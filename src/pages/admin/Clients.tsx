@@ -1,0 +1,996 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { useLanguage } from '../../contexts/LanguageContext';
+import { useApp } from '../../contexts/AppContext';
+import { useToast } from '../../contexts/ToastContext';
+import { Card } from '../../components/ui/Card';
+import { Modal } from '../../components/ui/Modal';
+import { UserStatus, VpnUser } from '../../types';
+import {
+  buildSshUri,
+  buildSubscriptionCard,
+  formatBytes,
+  formatDate,
+  getDaysRemaining,
+} from '../../lib/format';
+import QRCode from 'react-qr-code';
+import {
+  Plus,
+  Layers,
+  Search,
+  Copy,
+  QrCode,
+  Edit2,
+  Trash2,
+  Lock,
+  Unlock,
+  RotateCcw,
+  CalendarPlus,
+  RefreshCw,
+  ShieldAlert,
+  Check,
+} from 'lucide-react';
+
+export function AdminClients() {
+  const { t, lang } = useLanguage();
+  const {
+    users,
+    groups,
+    servers,
+    createUser,
+    bulkCreateUsers,
+    updateUser,
+    toggleUser,
+    resetUserUsage,
+    extendUser,
+    deleteUser,
+  } = useApp();
+  const { notify } = useToast();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | UserStatus>('all');
+  const [isUserModalOpen, setIsUserModalOpen] = useState(false);
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
+  const [qrUser, setQrUser] = useState<VpnUser | null>(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState<VpnUser | null>(null);
+  const [editingUser, setEditingUser] = useState<VpnUser | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [formData, setFormData] = useState({
+    name: '',
+    username: '',
+    password: '',
+    groupId: '',
+    quotaGb: 50,
+    expiryMode: 'fixed' as 'fixed' | 'first_connect',
+    expiryDays: 30,
+    maxConnections: 2,
+    enableUdpGw: true,
+    note: '',
+  });
+
+  const [bulkForm, setBulkForm] = useState({
+    prefix: 'sshuser',
+    count: 5,
+    groupId: '',
+    quotaGb: 50,
+    expiryMode: 'first_connect' as 'fixed' | 'first_connect',
+    expiryDays: 30,
+    maxConnections: 2,
+    enableUdpGw: true,
+  });
+  const [bulkCreated, setBulkCreated] = useState<VpnUser[]>([]);
+
+  // Open modals via quick-action query params
+  useEffect(() => {
+    const action = searchParams.get('action');
+    if (action === 'new') {
+      openAddModal();
+      setSearchParams({}, { replace: true });
+    } else if (action === 'bulk') {
+      setBulkCreated([]);
+      setBulkForm(prev => ({ ...prev, groupId: prev.groupId || String(groups[0]?.id || '') }));
+      setIsBulkModalOpen(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, groups]);
+
+  const generatePassword = () => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789@#%-';
+    let pass = '';
+    for (let i = 0; i < 12; i++) {
+      pass += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    setFormData(prev => ({ ...prev, password: pass }));
+  };
+
+  const openAddModal = () => {
+    setEditingUser(null);
+    setFormData({
+      name: '',
+      username: '',
+      password: '',
+      groupId: String(groups[0]?.id || ''),
+      quotaGb: 50,
+      expiryMode: 'fixed',
+      expiryDays: 30,
+      maxConnections: 2,
+      enableUdpGw: true,
+      note: '',
+    });
+    setIsUserModalOpen(true);
+  };
+
+  const openEditModal = (u: VpnUser) => {
+    setEditingUser(u);
+    const daysLeft = u.expiresAt ? Math.max(1, getDaysRemaining(u.expiresAt) || u.expiryDays) : u.expiryDays;
+    setFormData({
+      name: u.name,
+      username: u.username,
+      password: u.tunnelPassword || '',
+      groupId: u.groupId ? String(u.groupId) : '',
+      quotaGb: Number((u.quotaBytes / (1024 * 1024 * 1024)).toFixed(1)),
+      expiryMode: u.expiryMode,
+      expiryDays: daysLeft,
+      maxConnections: u.maxConnections,
+      enableUdpGw: u.enableUdpGw,
+      note: u.note || '',
+    });
+    setIsUserModalOpen(true);
+  };
+
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      const payload = {
+        name: formData.name.trim(),
+        username: formData.username.trim().toLowerCase(),
+        password: formData.password.trim(),
+        groupId: formData.groupId ? Number(formData.groupId) : null,
+        quotaGb: Number(formData.quotaGb),
+        expiryMode: formData.expiryMode,
+        expiryDays: Number(formData.expiryDays),
+        maxConnections: Number(formData.maxConnections),
+        enableUdpGw: formData.enableUdpGw,
+        note: formData.note.trim(),
+      };
+      if (editingUser) {
+        await updateUser(editingUser.id, payload);
+        notify(lang === 'fa' ? 'تغییرات کاربر ذخیره و روی نودها اعمال شد.' : 'User updated and synced.');
+      } else {
+        await createUser(payload);
+        notify(lang === 'fa' ? 'کاربر جدید ساخته و روی سرورها همگام شد.' : 'User provisioned across assigned nodes.');
+      }
+      setIsUserModalOpen(false);
+    } catch (err: any) {
+      notify(err?.message || 'Operation failed', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleBulkSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      const res = await bulkCreateUsers({
+        ...bulkForm,
+        groupId: bulkForm.groupId ? Number(bulkForm.groupId) : null,
+      });
+      setBulkCreated(res.users);
+      notify(
+        lang === 'fa'
+          ? `${res.count} کاربر با موفقیت ساخته شد.`
+          : `${res.count} accounts created successfully.`
+      );
+    } catch (err: any) {
+      notify(err?.message || 'Bulk generation failed', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const getAssignedServers = (u: VpnUser) => {
+    const grp = groups.find(g => g.id === u.groupId);
+    if (!grp) return [];
+    return servers.filter(s => grp.serverIds.includes(s.id));
+  };
+
+  const handleCopyCard = (u: VpnUser) => {
+    const assigned = getAssignedServers(u);
+    const cardText = buildSubscriptionCard(u, assigned, lang);
+    navigator.clipboard.writeText(cardText);
+    notify(lang === 'fa' ? 'کارت اشتراک در کلیپ‌بورد کپی شد.' : 'Account card copied to clipboard.');
+  };
+
+  const filteredUsers = useMemo(() => {
+    return users.filter(u => {
+      if (statusFilter !== 'all' && u.status !== statusFilter) return false;
+      if (query.trim()) {
+        const q = query.trim().toLowerCase();
+        return (
+          u.username.toLowerCase().includes(q) ||
+          u.name.toLowerCase().includes(q) ||
+          (u.note || '').toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [users, statusFilter, query]);
+
+  const statusMeta = (status: UserStatus) => {
+    switch (status) {
+      case 'active':
+        return { label: t('common.active'), cls: 'text-emerald-600 dark:text-emerald-400' };
+      case 'disabled':
+        return { label: t('common.disabled'), cls: 'text-zinc-500 dark:text-zinc-400' };
+      case 'expired':
+        return { label: t('common.expired'), cls: 'text-rose-600 dark:text-rose-400' };
+      case 'quota_exceeded':
+        return { label: t('common.quotaExceeded'), cls: 'text-amber-600 dark:text-amber-400' };
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
+            {t('clients.title')}
+          </h1>
+          <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">{t('clients.subtitle')}</p>
+        </div>
+        <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5 w-full sm:w-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setBulkCreated([]);
+              setBulkForm(prev => ({ ...prev, groupId: prev.groupId || String(groups[0]?.id || '') }));
+              setIsBulkModalOpen(true);
+            }}
+            className="h-9.5 sm:h-9 px-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
+          >
+            <Layers className="w-4 h-4 text-zinc-500 shrink-0" />
+            <span>{t('clients.bulk')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="h-9.5 sm:h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4 shrink-0" />
+            <span>{t('clients.add')}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Filter & Search Toolbar */}
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-zinc-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
+          <input
+            type="text"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            placeholder={t('common.search')}
+            className="w-full h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg ps-9 pe-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+          />
+        </div>
+
+        <div className="flex items-center gap-1 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 overflow-x-auto">
+          {(['all', 'active', 'expired', 'quota_exceeded', 'disabled'] as const).map(st => {
+            const labelMap = {
+              all: t('common.all'),
+              active: t('common.active'),
+              expired: t('common.expired'),
+              quota_exceeded: t('common.quotaExceeded'),
+              disabled: t('common.disabled'),
+            };
+            const active = statusFilter === st;
+            return (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-white dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50 shadow-2xs'
+                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100'
+                }`}
+              >
+                {labelMap[st]}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Users Table */}
+      <Card className="p-0 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-start border-collapse">
+            <thead>
+              <tr className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-100/60 dark:bg-zinc-900/90 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                <th className="px-5 py-3 text-start">{t('clients.name')}</th>
+                <th className="px-5 py-3 text-start">{t('clients.group')}</th>
+                <th className="px-5 py-3 text-start">{t('clients.quota').split('(')[0]}</th>
+                <th className="px-5 py-3 text-start">{t('clients.expiryMode')}</th>
+                <th className="px-5 py-3 text-start">{lang === 'fa' ? 'وضعیت' : 'Status'}</th>
+                <th className="px-5 py-3 text-end">{lang === 'fa' ? 'عملیات' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800 text-sm">
+              {filteredUsers.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-5 py-12 text-center">
+                    <p className="text-sm text-zinc-500 dark:text-zinc-400">{t('clients.empty')}</p>
+                    <button
+                      type="button"
+                      onClick={openAddModal}
+                      className="mt-3 h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{t('clients.add')}</span>
+                    </button>
+                  </td>
+                </tr>
+              ) : (
+                filteredUsers.map(user => {
+                  const grp = groups.find(g => g.id === user.groupId);
+                  const ratio = user.quotaBytes > 0 ? user.usedBytes / user.quotaBytes : 0;
+                  const meta = statusMeta(user.status);
+                  const daysRem = getDaysRemaining(user.expiresAt);
+
+                  return (
+                    <tr
+                      key={user.id}
+                      className="hover:bg-zinc-100/60 dark:hover:bg-zinc-800/40 transition-colors"
+                    >
+                      <td className="px-5 py-3.5">
+                        <div className="font-medium text-zinc-950 dark:text-zinc-50">{user.name}</div>
+                        <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 flex items-center gap-2">
+                          <span className="font-mono" dir="ltr">{user.username}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">
+                            {user.activeSessions || 0}/{user.maxConnections} {lang === 'fa' ? 'دستگاه' : 'conn'}
+                          </span>
+                        </div>
+                      </td>
+
+                      <td className="px-5 py-3.5 text-zinc-700 dark:text-zinc-300 text-xs">
+                        {grp?.name || '—'}
+                      </td>
+
+                      <td className="px-5 py-3.5">
+                        <div className="text-xs tabular-nums text-zinc-900 dark:text-zinc-100">
+                          <span className="font-mono" dir="ltr">{formatBytes(user.usedBytes)}</span>
+                          {' / '}
+                          {user.quotaBytes > 0 ? (
+                            <span className="font-mono" dir="ltr">{formatBytes(user.quotaBytes)}</span>
+                          ) : (
+                            <span>{t('common.unlimited')}</span>
+                          )}
+                        </div>
+                        {user.quotaBytes > 0 && (
+                          <div className="w-28 h-1.5 bg-zinc-200 dark:bg-zinc-800 rounded-full mt-1.5 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                ratio >= 0.9 ? 'bg-rose-600' : ratio >= 0.75 ? 'bg-amber-500' : 'bg-emerald-600'
+                              }`}
+                              style={{ width: `${Math.min(100, ratio * 100)}%` }}
+                            />
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="px-5 py-3.5 text-xs">
+                        <div className="font-medium tabular-nums text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
+                          {user.expiryMode === 'first_connect' && !user.expiresAt
+                            ? `${user.expiryDays} ${t('common.days')} · ${lang === 'fa' ? 'اولین اتصال' : '1st connect'}`
+                            : formatDate(user.expiresAt, lang)}
+                        </div>
+                        {daysRem !== null && (
+                          <div className="text-zinc-500 dark:text-zinc-400 mt-0.5 tabular-nums">
+                            {daysRem > 0
+                              ? `${daysRem} ${t('common.days')}`
+                              : lang === 'fa'
+                              ? 'منقضی شده'
+                              : 'Expired'}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="px-5 py-3.5">
+                        <span className={`text-xs font-medium whitespace-nowrap ${meta.cls}`}>{meta.label}</span>
+                      </td>
+
+                      <td className="px-5 py-3.5">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCard(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            title={t('clients.copyCard')}
+                          >
+                            <Copy className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setQrUser(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            title={t('clients.qrConfig')}
+                          >
+                            <QrCode className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await extendUser(user.id, 30);
+                                notify(lang === 'fa' ? 'اعتبار کاربر ۳۰ روز تمدید شد.' : 'Extended by 30 days.');
+                              } catch (err: any) {
+                                notify(err?.message || 'Error', 'error');
+                              }
+                            }}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            title={t('clients.extend30')}
+                          >
+                            <CalendarPlus className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await resetUserUsage(user.id);
+                                notify(lang === 'fa' ? 'حجم مصرفی کاربر صفر شد.' : 'Usage reset to 0.');
+                              } catch (err: any) {
+                                notify(err?.message || 'Error', 'error');
+                              }
+                            }}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            title={t('clients.resetUsage')}
+                          >
+                            <RotateCcw className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await toggleUser(user.id);
+                                notify(
+                                  user.status === 'disabled'
+                                    ? lang === 'fa'
+                                      ? 'کاربر فعال شد.'
+                                      : 'User unlocked.'
+                                    : lang === 'fa'
+                                    ? 'کاربر مسدود شد.'
+                                    : 'User locked.'
+                                );
+                              } catch (err: any) {
+                                notify(err?.message || 'Error', 'error');
+                              }
+                            }}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            title={user.status === 'disabled' ? t('clients.unlock') : t('clients.lock')}
+                          >
+                            {user.status === 'disabled' ? (
+                              <Unlock className="w-4 h-4" />
+                            ) : (
+                              <Lock className="w-4 h-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            title={t('common.edit')}
+                          >
+                            <Edit2 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteUser(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 transition-colors"
+                            title={t('common.delete')}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* Single User Create / Edit Modal */}
+      <Modal
+        isOpen={isUserModalOpen}
+        onClose={() => setIsUserModalOpen(false)}
+        title={editingUser ? t('clients.edit') : t('clients.add')}
+        maxWidth="xl"
+        footer={
+          <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2.5">
+            <button
+              type="button"
+              onClick={() => setIsUserModalOpen(false)}
+              className="h-9.5 sm:h-9 px-4 sm:min-w-[104px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors inline-flex items-center justify-center"
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              form="nexus-user-form"
+              disabled={submitting}
+              className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Check className="w-4 h-4" />
+              <span>{t('common.save')}</span>
+            </button>
+          </div>
+        }
+      >
+        <form id="nexus-user-form" onSubmit={handleSaveUser} className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                {t('clients.name')}
+              </label>
+              <input
+                required
+                type="text"
+                value={formData.name}
+                onChange={e => setFormData({ ...formData, name: e.target.value })}
+                placeholder={lang === 'fa' ? 'مثلاً اشتراک نقره‌ای ۱' : 'e.g. Client Account 01'}
+                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                {t('clients.username')}
+              </label>
+              <input
+                required
+                disabled={Boolean(editingUser)}
+                type="text"
+                dir="ltr"
+                value={formData.username}
+                onChange={e => setFormData({ ...formData, username: e.target.value.toLowerCase() })}
+                placeholder="vpn_user01"
+                className="w-full h-10 bg-white dark:bg-zinc-900 disabled:opacity-60 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              {t('clients.password')}
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                dir={formData.password ? 'ltr' : 'auto'}
+                value={formData.password}
+                onChange={e => setFormData({ ...formData, password: e.target.value })}
+                placeholder={lang === 'fa' ? 'خالی بگذارید تا خودکار ساخته شود' : 'Leave empty to auto-generate'}
+                className={`flex-1 h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 ${
+                  formData.password ? 'font-mono' : ''
+                }`}
+              />
+              <button
+                type="button"
+                onClick={generatePassword}
+                className="h-10 px-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>{t('clients.password.generate')}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                {t('clients.group')}
+              </label>
+              <select
+                value={formData.groupId}
+                onChange={e => setFormData({ ...formData, groupId: e.target.value })}
+                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              >
+                <option value="">{lang === 'fa' ? 'بدون گروه' : 'Unassigned'}</option>
+                {groups.map(g => (
+                  <option key={g.id} value={g.id}>
+                    {g.name} ({g.serverIds.length})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                {t('clients.expiryMode')}
+              </label>
+              <select
+                value={formData.expiryMode}
+                onChange={e =>
+                  setFormData({ ...formData, expiryMode: e.target.value as 'fixed' | 'first_connect' })
+                }
+                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              >
+                <option value="fixed">{t('clients.expiryFixed')}</option>
+                <option value="first_connect">{t('clients.expiryFirstConnect')}</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                  {t('clients.quota')}
+                </label>
+                <span className="text-[11px] text-zinc-400 whitespace-nowrap">
+                  {lang === 'fa' ? '۰ = نامحدود' : '0 = unlim.'}
+                </span>
+              </div>
+              <input
+                required
+                min={0}
+                step="0.5"
+                type="number"
+                dir="ltr"
+                value={formData.quotaGb}
+                onChange={e => setFormData({ ...formData, quotaGb: Number(e.target.value) })}
+                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
+                {t('clients.expiresDays')}
+              </label>
+              <input
+                required
+                min={1}
+                max={3650}
+                type="number"
+                dir="ltr"
+                value={formData.expiryDays}
+                onChange={e => setFormData({ ...formData, expiryDays: Number(e.target.value) })}
+                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
+                {t('clients.connections')}
+              </label>
+              <input
+                required
+                min={1}
+                max={100}
+                type="number"
+                dir="ltr"
+                value={formData.maxConnections}
+                onChange={e => setFormData({ ...formData, maxConnections: Number(e.target.value) })}
+                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              {t('clients.note')}
+            </label>
+            <input
+              type="text"
+              value={formData.note}
+              onChange={e => setFormData({ ...formData, note: e.target.value })}
+              className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            />
+          </div>
+
+          <label className="flex items-center gap-2.5 cursor-pointer pt-0.5">
+            <input
+              type="checkbox"
+              checked={formData.enableUdpGw}
+              onChange={e => setFormData({ ...formData, enableUdpGw: e.target.checked })}
+              className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
+            />
+            <span className="text-sm text-zinc-700 dark:text-zinc-300">{t('clients.udp')}</span>
+          </label>
+
+          <div className="flex items-start gap-2.5 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+            <ShieldAlert className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <span>{t('clients.shellNotice')}</span>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Bulk Create Modal */}
+      <Modal
+        isOpen={isBulkModalOpen}
+        onClose={() => setIsBulkModalOpen(false)}
+        title={t('clients.bulkTitle')}
+        maxWidth="xl"
+        footer={
+          bulkCreated.length > 0 ? (
+            <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsBulkModalOpen(false)}
+                className="h-9.5 sm:h-9 px-4 sm:min-w-[104px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center justify-center"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const lines = bulkCreated.map(u => `${u.username}:${u.tunnelPassword}`).join('\n');
+                  navigator.clipboard.writeText(lines);
+                  notify(lang === 'fa' ? 'لیست همه اکانت‌ها کپی شد.' : 'All credentials copied.');
+                }}
+                className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
+              >
+                <Copy className="w-4 h-4" />
+                <span>{t('common.copy')}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsBulkModalOpen(false)}
+                className="h-9.5 sm:h-9 px-4 sm:min-w-[104px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center justify-center"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                form="nexus-bulk-form"
+                disabled={submitting}
+                className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
+              >
+                <Layers className="w-4 h-4" />
+                <span>{t('clients.bulk')}</span>
+              </button>
+            </div>
+          )
+        }
+      >
+        {bulkCreated.length > 0 ? (
+          <div className="space-y-4">
+            <p className="text-sm text-emerald-600 dark:text-emerald-400 font-medium">
+              {t('clients.bulkSuccess')}
+            </p>
+            <div className="max-h-72 overflow-y-auto rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 p-3 font-mono text-xs space-y-1.5" dir="ltr">
+              {bulkCreated.map(u => (
+                <div key={u.id} className="flex items-center justify-between py-1 border-b border-zinc-200/60 dark:border-zinc-800/60 last:border-0">
+                  <span>{u.username}</span>
+                  <span className="text-emerald-600 dark:text-emerald-400">{u.tunnelPassword}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <form id="nexus-bulk-form" onSubmit={handleBulkSubmit} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkPrefix')}</label>
+                <input
+                  required
+                  type="text"
+                  dir="ltr"
+                  value={bulkForm.prefix}
+                  onChange={e => setBulkForm({ ...bulkForm, prefix: e.target.value.toLowerCase() })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkCount')}</label>
+                <input
+                  required
+                  min={1}
+                  max={50}
+                  type="number"
+                  dir="ltr"
+                  value={bulkForm.count}
+                  onChange={e => setBulkForm({ ...bulkForm, count: Number(e.target.value) })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.group')}</label>
+                <select
+                  value={bulkForm.groupId}
+                  onChange={e => setBulkForm({ ...bulkForm, groupId: e.target.value })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100"
+                >
+                  <option value="">{lang === 'fa' ? 'بدون گروه' : 'Unassigned'}</option>
+                  {groups.map(g => (
+                    <option key={g.id} value={g.id}>{g.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.expiryMode')}</label>
+                <select
+                  value={bulkForm.expiryMode}
+                  onChange={e => setBulkForm({ ...bulkForm, expiryMode: e.target.value as 'fixed' | 'first_connect' })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100"
+                >
+                  <option value="first_connect">{t('clients.expiryFirstConnect')}</option>
+                  <option value="fixed">{t('clients.expiryFixed')}</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">{t('clients.quota')}</label>
+                  <span className="text-[11px] text-zinc-400 whitespace-nowrap">{lang === 'fa' ? '۰ = نامحدود' : '0 = unlim.'}</span>
+                </div>
+                <input
+                  required
+                  min={0}
+                  type="number"
+                  dir="ltr"
+                  value={bulkForm.quotaGb}
+                  onChange={e => setBulkForm({ ...bulkForm, quotaGb: Number(e.target.value) })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.expiresDays')}</label>
+                <input
+                  required
+                  min={1}
+                  type="number"
+                  dir="ltr"
+                  value={bulkForm.expiryDays}
+                  onChange={e => setBulkForm({ ...bulkForm, expiryDays: Number(e.target.value) })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.connections')}</label>
+                <input
+                  required
+                  min={1}
+                  type="number"
+                  dir="ltr"
+                  value={bulkForm.maxConnections}
+                  onChange={e => setBulkForm({ ...bulkForm, maxConnections: Number(e.target.value) })}
+                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* QR & SSH Connection URI Modal */}
+      <Modal
+        isOpen={Boolean(qrUser)}
+        onClose={() => setQrUser(null)}
+        title={qrUser ? `${qrUser.name} (${qrUser.username})` : ''}
+        subtitle={t('clients.qrConfig')}
+        maxWidth="lg"
+      >
+        {qrUser && (
+          <div className="space-y-5">
+            <div className="flex items-center justify-between p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs font-mono" dir="ltr">
+              <div>
+                <span className="text-zinc-500">User: </span>
+                <span className="text-zinc-900 dark:text-zinc-100">{qrUser.username}</span>
+                <span className="mx-3 text-zinc-400">·</span>
+                <span className="text-zinc-500">Pass: </span>
+                <span className="text-emerald-600 dark:text-emerald-400">{qrUser.tunnelPassword}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopyCard(qrUser)}
+                className="px-2.5 py-1 rounded bg-emerald-600 text-white font-sans font-medium text-xs"
+              >
+                {t('clients.copyCard')}
+              </button>
+            </div>
+
+            {getAssignedServers(qrUser).length === 0 ? (
+              <p className="text-sm text-zinc-500 text-center py-6">
+                {lang === 'fa' ? 'هیچ سروری به گروه این کاربر تخصیص داده نشده است.' : 'No nodes assigned to this user pool.'}
+              </p>
+            ) : (
+              <div className="space-y-4">
+                {getAssignedServers(qrUser).map(srv => {
+                  const uri = buildSshUri(qrUser, srv);
+                  return (
+                    <div key={srv.id} className="p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 space-y-3">
+                      <div className="flex items-center justify-between text-sm">
+                        <span className="font-medium text-zinc-900 dark:text-zinc-100">{srv.name}</span>
+                        <span className="text-xs font-mono text-zinc-500">{srv.ip}:{srv.sshPort}</span>
+                      </div>
+                      <div className="flex justify-center bg-white p-3 rounded-lg w-fit mx-auto border border-zinc-200">
+                        <QRCode value={uri} size={140} />
+                      </div>
+                      <div className="flex items-center gap-2 bg-zinc-100 dark:bg-zinc-900 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800" dir="ltr">
+                        <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 truncate flex-1">
+                          {uri}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(uri);
+                            notify(t('common.copied'));
+                          }}
+                          className="p-1.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+
+      {/* Confirm Delete Modal */}
+      <Modal
+        isOpen={Boolean(confirmDeleteUser)}
+        onClose={() => setConfirmDeleteUser(null)}
+        title={t('common.delete')}
+        maxWidth="md"
+        footer={
+          confirmDeleteUser ? (
+            <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteUser(null)}
+                className="h-9.5 sm:h-9 px-4 sm:min-w-[100px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center justify-center"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await deleteUser(confirmDeleteUser.id);
+                    setConfirmDeleteUser(null);
+                    notify(lang === 'fa' ? 'کاربر با موفقیت حذف شد.' : 'User deleted.');
+                  } catch (err: any) {
+                    notify(err?.message || 'Delete failed', 'error');
+                  }
+                }}
+                className="h-9.5 sm:h-9 px-4 sm:min-w-[100px] rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium inline-flex items-center justify-center"
+              >
+                {t('common.delete')}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {confirmDeleteUser && (
+          <p className="text-sm text-zinc-600 dark:text-zinc-300 leading-relaxed">
+            {lang === 'fa'
+              ? `آیا از حذف کامل کاربر «${confirmDeleteUser.username}» از دیتابیس و تمام سرورهای لینوکسی مطمئن هستید؟`
+              : `Permanently delete user "${confirmDeleteUser.username}" from the database and all assigned Ubuntu nodes?`}
+          </p>
+        )}
+      </Modal>
+    </div>
+  );
+}

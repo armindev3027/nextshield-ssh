@@ -1,0 +1,209 @@
+import { addSystemLog, getDb } from '../db';
+import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
+import { executeUserSyncAcrossServers, processPendingSyncQueue } from './SyncQueue';
+
+let timer: NodeJS.Timeout | null = null;
+let tickInFlight = false;
+
+const MAX_FLEET_CONCURRENCY = 6;
+
+function computeCooldownIso(consecutiveFailures: number): string {
+  // Exponential circuit breaker: 2m -> 5m -> 10m
+  const mins = consecutiveFailures <= 2 ? 2 : consecutiveFailures === 3 ? 5 : 10;
+  return new Date(Date.now() + mins * 60 * 1000).toISOString();
+}
+
+async function runHousekeepingTick(): Promise<void> {
+  if (tickInFlight) return;
+  tickInFlight = true;
+
+  try {
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+
+    // 1. Purge expired auth sessions & expired enrollment tokens
+    db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ?').run(nowIso);
+    db.prepare('DELETE FROM node_enrollments WHERE expires_at <= ? AND used_at IS NULL').run(nowIso);
+
+    const groups = db.prepare('SELECT id, server_ids FROM groups').all() as Array<{ id: number; server_ids: string }>;
+    const servers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+    const serverMap = new Map<number, ServerRecord>();
+    for (const s of servers) serverMap.set(s.id, s);
+
+    // 2. Collect real iptables traffic bytes & active sessions across nodes with bounded concurrency
+    const incUsageStmt = db.prepare('UPDATE users SET used_bytes = used_bytes + ? WHERE username = ?');
+    const allUsers = db
+      .prepare('SELECT id, username, expiry_mode, expiry_days, first_connected_at, max_connections FROM users')
+      .all() as any[];
+    const userByName = new Map<string, any>();
+    for (const u of allUsers) userByName.set(u.username, u);
+
+    const activePollServers = servers.filter(srv => {
+      if (srv.mode === 'remote' && srv.cooldown_until && new Date(srv.cooldown_until).getTime() > nowMs) {
+        return false; // Circuit breaker open: skip slow/unreachable node until cooldown expires
+      }
+      return true;
+    });
+
+    await runWithConcurrency(activePollServers, MAX_FLEET_CONCURRENCY, async srv => {
+      if (srv.mode === 'local' && !nodeExecutor.isHostExecutionEnabled()) return;
+
+      const { deltas, sandbox: trafficSandbox } = await nodeExecutor.collectUserTrafficDeltas(srv);
+      if (!trafficSandbox) {
+        for (const [uname, bytes] of Object.entries(deltas)) {
+          incUsageStmt.run(bytes, uname);
+        }
+      }
+
+      const { sessions, sandbox: sessSandbox } = await nodeExecutor.readLiveSessions(srv);
+      if (!sessSandbox) {
+        db.prepare('DELETE FROM sessions WHERE server_id = ?').run(srv.id);
+        const insSess = db.prepare(`
+          INSERT OR REPLACE INTO sessions (id, user_id, username, server_id, client_ip, pid, protocol, started_at, bytes_used)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+        `);
+        const counts = new Map<string, number>();
+
+        for (const s of sessions) {
+          const matched = userByName.get(s.username);
+          const count = (counts.get(s.username) || 0) + 1;
+          counts.set(s.username, count);
+
+          if (matched && count > matched.max_connections) {
+            await nodeExecutor.killPid(srv, s.pid);
+            addSystemLog('warn', 'scheduler', `Auto-kicked excess session PID ${s.pid} for '${s.username}' on ${srv.name}.`);
+            continue;
+          }
+
+          if (matched && matched.expiry_mode === 'first_connect' && !matched.first_connected_at) {
+            const expIso = new Date(Date.now() + matched.expiry_days * 24 * 60 * 60 * 1000).toISOString();
+            db.prepare('UPDATE users SET first_connected_at = ?, expires_at = ? WHERE id = ?').run(nowIso, expIso, matched.id);
+            matched.first_connected_at = nowIso;
+            addSystemLog('info', 'scheduler', `Activated first-connect timer for '${s.username}' (expires ${expIso.slice(0, 10)}).`);
+          }
+
+          insSess.run(`${srv.id}-${s.pid}`, matched?.id ?? null, s.username, srv.id, s.clientIp, s.pid, s.protocol, s.startedAt);
+        }
+      }
+    });
+
+    // 3. Auto-enforce expired & over-quota users (with persistent SyncQueue fallback)
+    const expiredUsers = db
+      .prepare("SELECT id, username, group_id FROM users WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?")
+      .all(nowIso) as any[];
+
+    const overQuotaUsers = db
+      .prepare("SELECT id, username, group_id FROM users WHERE status = 'active' AND quota_bytes > 0 AND used_bytes >= quota_bytes")
+      .all() as any[];
+
+    const getGroupServers = (groupId: number | null): ServerRecord[] => {
+      if (!groupId) return [];
+      const grp = groups.find(g => g.id === groupId);
+      if (!grp) return [];
+      const ids: number[] = JSON.parse(grp.server_ids || '[]');
+      return ids.map(id => serverMap.get(id)).filter((s): s is ServerRecord => Boolean(s));
+    };
+
+    for (const u of expiredUsers) {
+      db.prepare("UPDATE users SET status = 'expired' WHERE id = ?").run(u.id);
+      await executeUserSyncAcrossServers(getGroupServers(u.group_id), 'lock_user', {
+        userId: u.id,
+        username: u.username,
+      });
+      addSystemLog('warn', 'scheduler', `User '${u.username}' automatically suspended (expired).`);
+    }
+
+    for (const u of overQuotaUsers) {
+      db.prepare("UPDATE users SET status = 'quota_exceeded' WHERE id = ?").run(u.id);
+      await executeUserSyncAcrossServers(getGroupServers(u.group_id), 'lock_user', {
+        userId: u.id,
+        username: u.username,
+      });
+      addSystemLog('warn', 'scheduler', `User '${u.username}' automatically suspended (quota reached).`);
+    }
+
+    // 4. Collect rolling metrics & drive per-node circuit breakers in parallel (max 6 nodes at once)
+    const label = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    await runWithConcurrency(activePollServers, MAX_FLEET_CONCURRENCY, async srv => {
+      const metrics = await nodeExecutor.collectMetrics(srv);
+
+      if (!metrics.reachable) {
+        const failures = Number(srv.consecutive_failures || 0) + 1;
+        const nextStatus = failures >= 3 ? 'offline' : 'online';
+        const cooldownUntil = failures >= 2 ? computeCooldownIso(failures) : null;
+        db.prepare(`
+          UPDATE servers
+          SET status = ?, consecutive_failures = ?, last_error = ?, latency_ms = ?, cooldown_until = ?, last_checked_at = ?
+          WHERE id = ?
+        `).run(
+          nextStatus,
+          failures,
+          (metrics.error || 'SSH unreachable').slice(0, 200),
+          metrics.latencyMs,
+          cooldownUntil,
+          nowIso,
+          srv.id
+        );
+        if (failures === 3) {
+          addSystemLog('error', 'nodes', `Node '${srv.name}' (${srv.ip}) marked offline after 3 failed health probes.`);
+        }
+        return;
+      }
+
+      const history = JSON.parse((srv as any).stats_history || '[]') as any[];
+      history.push({
+        time: label,
+        cpu: metrics.cpuUsage,
+        ram: metrics.ramUsage,
+        networkIn: metrics.networkIn,
+        networkOut: metrics.networkOut,
+      });
+      const trimmed = history.slice(-24);
+
+      db.prepare(`
+        UPDATE servers
+        SET status = 'online', cpu_usage = ?, ram_usage = ?, disk_usage = ?, uptime = ?,
+            network_in = ?, network_out = ?, services_status = ?, stats_history = ?,
+            latency_ms = ?, consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
+        WHERE id = ?
+      `).run(
+        metrics.cpuUsage,
+        metrics.ramUsage,
+        metrics.diskUsage,
+        metrics.uptime,
+        metrics.networkIn,
+        metrics.networkOut,
+        JSON.stringify(metrics.services),
+        JSON.stringify(trimmed),
+        metrics.latencyMs,
+        nowIso,
+        srv.id
+      );
+    });
+
+    // 5. Replay any queued user mutations for nodes that have recovered
+    await processPendingSyncQueue(false);
+  } catch (err) {
+    console.error('[Scheduler Tick Error]', err);
+  } finally {
+    tickInFlight = false;
+  }
+}
+
+export function startScheduler(): void {
+  if (timer) return;
+  setTimeout(() => {
+    void runHousekeepingTick();
+  }, 1500);
+  timer = setInterval(() => {
+    void runHousekeepingTick();
+  }, 60 * 1000);
+}
+
+export function stopScheduler(): void {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+}

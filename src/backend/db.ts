@@ -1,0 +1,361 @@
+import { DatabaseSync } from 'node:sqlite';
+import path from 'path';
+import fs from 'fs';
+import { decryptSecret, encryptSecret, generateEd25519SshKeyPair } from './crypto';
+
+let dbInstance: DatabaseSync | null = null;
+
+function tableHasColumn(db: DatabaseSync, table: string, column: string): boolean {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return rows.some(r => r.name === column);
+  } catch {
+    return false;
+  }
+}
+
+function getTableCount(db: DatabaseSync, table: string): number {
+  const row = db.prepare(`SELECT COUNT(*) as count FROM ${table}`).get() as { count: number };
+  return row?.count ?? 0;
+}
+
+export function getDb(): DatabaseSync {
+  if (dbInstance) return dbInstance;
+
+  const dbDir = path.join(process.cwd(), 'data');
+  if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+  }
+
+  const dbPath = path.join(dbDir, 'database.sqlite');
+  dbInstance = new DatabaseSync(dbPath);
+  dbInstance.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+
+  // Detect legacy prototype schema and migrate cleanly
+  const hasOldUsers = tableHasColumn(dbInstance, 'users', 'password') && !tableHasColumn(dbInstance, 'users', 'password_hash');
+  if (hasOldUsers) {
+    dbInstance.exec('DROP TABLE IF EXISTS users; DROP TABLE IF EXISTS servers; DROP TABLE IF EXISTS groups;');
+  }
+
+  dbInstance.exec(`
+    CREATE TABLE IF NOT EXISTS admins (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      password_hash TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      token TEXT PRIMARY KEY,
+      role TEXT NOT NULL,
+      subject_id INTEGER NOT NULL,
+      username TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS servers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      ip TEXT NOT NULL,
+      location TEXT DEFAULT 'Primary',
+      mode TEXT NOT NULL DEFAULT 'local',
+      ssh_port INTEGER NOT NULL DEFAULT 22,
+      dropbear_port INTEGER NOT NULL DEFAULT 443,
+      ws_port INTEGER NOT NULL DEFAULT 80,
+      stunnel_port INTEGER NOT NULL DEFAULT 444,
+      udpgw_port INTEGER NOT NULL DEFAULT 7300,
+      enable_dropbear INTEGER NOT NULL DEFAULT 1,
+      enable_ws INTEGER NOT NULL DEFAULT 1,
+      enable_stunnel INTEGER NOT NULL DEFAULT 1,
+      enable_udpgw INTEGER NOT NULL DEFAULT 1,
+      ssh_username TEXT NOT NULL DEFAULT 'root',
+      auth_type TEXT NOT NULL DEFAULT 'local',
+      encrypted_secret TEXT DEFAULT '',
+      custom_config TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'online',
+      cpu_usage REAL NOT NULL DEFAULT 0,
+      ram_usage REAL NOT NULL DEFAULT 0,
+      disk_usage REAL NOT NULL DEFAULT 0,
+      uptime TEXT DEFAULT '',
+      network_in REAL NOT NULL DEFAULT 0,
+      network_out REAL NOT NULL DEFAULT 0,
+      stats_history TEXT NOT NULL DEFAULT '[]',
+      services_status TEXT NOT NULL DEFAULT '{}',
+      last_checked_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      server_ids TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      encrypted_tunnel_password TEXT NOT NULL,
+      group_id INTEGER,
+      quota_bytes INTEGER NOT NULL DEFAULT 0,
+      used_bytes INTEGER NOT NULL DEFAULT 0,
+      expiry_mode TEXT NOT NULL DEFAULT 'fixed',
+      expiry_days INTEGER NOT NULL DEFAULT 30,
+      expires_at TEXT,
+      first_connected_at TEXT,
+      max_connections INTEGER NOT NULL DEFAULT 2,
+      enable_udpgw INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active',
+      note TEXT DEFAULT '',
+      sub_token TEXT UNIQUE NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER,
+      username TEXT NOT NULL,
+      server_id INTEGER NOT NULL,
+      client_ip TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      protocol TEXT NOT NULL DEFAULT 'openssh',
+      started_at TEXT NOT NULL,
+      bytes_used INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      timestamp TEXT NOT NULL,
+      level TEXT NOT NULL DEFAULT 'info',
+      source TEXT NOT NULL DEFAULT 'system',
+      message TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS announcements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      type TEXT NOT NULL DEFAULT 'info',
+      group_id TEXT NOT NULL DEFAULT 'all',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS banned_ips (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      ip TEXT NOT NULL,
+      reason TEXT DEFAULT 'SSH brute-force protection',
+      banned_at TEXT NOT NULL,
+      UNIQUE(server_id, ip),
+      FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS node_enrollments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      token_hash TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      location TEXT NOT NULL DEFAULT 'Global',
+      group_id INTEGER,
+      ssh_port INTEGER NOT NULL DEFAULT 22,
+      dropbear_port INTEGER NOT NULL DEFAULT 443,
+      ws_port INTEGER NOT NULL DEFAULT 80,
+      stunnel_port INTEGER NOT NULL DEFAULT 444,
+      udpgw_port INTEGER NOT NULL DEFAULT 7300,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS node_sync_queue (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      server_id INTEGER NOT NULL,
+      action TEXT NOT NULL,
+      user_id INTEGER,
+      username TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      next_retry_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(server_id, username),
+      FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+    );
+  `);
+
+  // Safe idempotent column migrations for multi-node health, latency & host key pinning
+  const serverColumnMigrations: Array<[string, string]> = [
+    ['host_fingerprint', "TEXT NOT NULL DEFAULT ''"],
+    ['consecutive_failures', 'INTEGER NOT NULL DEFAULT 0'],
+    ['last_error', "TEXT NOT NULL DEFAULT ''"],
+    ['latency_ms', 'INTEGER NOT NULL DEFAULT 0'],
+    ['os_info', "TEXT NOT NULL DEFAULT ''"],
+    ['cooldown_until', 'TEXT'],
+  ];
+  for (const [col, def] of serverColumnMigrations) {
+    if (!tableHasColumn(dbInstance, 'servers', col)) {
+      dbInstance.exec(`ALTER TABLE servers ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  // Seed default panel settings cleanly if absent
+  const defaultSettings: Record<string, string> = {
+    panelName: 'Nexus Connect',
+    panelSubtitle: 'Ubuntu SSH Tunnel & Node Control Plane',
+    panelNameFa: 'نکسوس کانکت',
+    panelSubtitleFa: 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
+    primaryColor: '#10b981',
+    defaultLanguage: 'fa',
+    securityAntiBruteforce: 'true',
+    securityDisableRootPassword: 'false',
+    securityEnforceNoLoginShell: 'true',
+    defaultMaxConnections: '2',
+    sshBanner: 'Authorized SSH tunnel connections only.',
+  };
+
+  const upsertSetting = dbInstance.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+  for (const [k, v] of Object.entries(defaultSettings)) {
+    upsertSetting.run(k, v);
+  }
+
+  // Seed clean primary local Ubuntu node & default pool on fresh DB (zero personal data or hardcoded passwords)
+  if (getTableCount(dbInstance, 'servers') === 0) {
+    const now = new Date().toISOString();
+    const defaultServices = JSON.stringify({
+      openssh: 'active',
+      dropbear: 'active',
+      udpgw: 'active',
+      ws: 'active',
+      stunnel: 'active',
+      fail2ban: 'active',
+    });
+    const insertSrv = dbInstance.prepare(`
+      INSERT INTO servers (
+        name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
+        enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
+        ssh_username, auth_type, encrypted_secret, status, services_status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const publicIp = (process.env.NEXUS_PUBLIC_IP || '').trim() || '127.0.0.1';
+    const sshPort = Number(process.env.NEXUS_SSH_PORT) || 22;
+    const dropbearPort = Number(process.env.NEXUS_DROPBEAR_PORT) || 443;
+    const wsPort = Number(process.env.NEXUS_WS_PORT) || 80;
+    const stunnelPort = Number(process.env.NEXUS_STUNNEL_PORT) || 444;
+    const udpgwPort = Number(process.env.NEXUS_UDPGW_PORT) || 7300;
+
+    const srvResult = insertSrv.run(
+      'Primary Ubuntu Host',
+      publicIp,
+      'Local Host',
+      'local',
+      sshPort,
+      dropbearPort,
+      wsPort,
+      stunnelPort,
+      udpgwPort,
+      1,
+      1,
+      1,
+      1,
+      'root',
+      'local',
+      '',
+      'online',
+      defaultServices,
+      now
+    );
+
+    if (getTableCount(dbInstance, 'groups') === 0) {
+      dbInstance.prepare(
+        'INSERT INTO groups (name, description, server_ids, created_at) VALUES (?, ?, ?, ?)'
+      ).run('Default Node Pool', 'Primary local Ubuntu server group', JSON.stringify([Number(srvResult.lastInsertRowid)]), now);
+    }
+
+    dbInstance.prepare(
+      'INSERT INTO logs (timestamp, level, source, message) VALUES (?, ?, ?, ?)'
+    ).run(now, 'info', 'system', 'Nexus Connect database initialized with Primary Ubuntu Host.');
+  }
+
+  return dbInstance;
+}
+
+export function addSystemLog(level: 'info' | 'warn' | 'error', source: string, message: string): void {
+  try {
+    const db = getDb();
+    db.prepare('INSERT INTO logs (timestamp, level, source, message) VALUES (?, ?, ?, ?)').run(
+      new Date().toISOString(),
+      level,
+      source,
+      message
+    );
+    // Keep log table bounded to last 500 entries
+    db.exec('DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)');
+  } catch (err) {
+    console.error('[Log Error]', err);
+  }
+}
+
+export function getAllSettings(): Record<string, string> {
+  const db = getDb();
+  const rows = db.prepare('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
+  const map: Record<string, string> = {};
+  for (const r of rows) map[r.key] = r.value;
+  return map;
+}
+
+export function getOrCreateControlPlaneKey(): {
+  publicKey: string;
+  privateKey: string;
+  fingerprint: string;
+} {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      "SELECT key, value FROM settings WHERE key IN ('controlPlanePublicKey', 'controlPlanePrivateKeyEnc', 'controlPlaneKeyFingerprint')"
+    )
+    .all() as Array<{ key: string; value: string }>;
+  const map = new Map(rows.map(r => [r.key, r.value]));
+
+  const existingPub = map.get('controlPlanePublicKey');
+  const existingPrivEnc = map.get('controlPlanePrivateKeyEnc');
+  const existingFp = map.get('controlPlaneKeyFingerprint');
+  const decrypted = existingPrivEnc ? decryptSecret(existingPrivEnc) : '';
+
+  if (existingPub && decrypted && existingFp) {
+    return { publicKey: existingPub, privateKey: decrypted, fingerprint: existingFp };
+  }
+
+  return rotateControlPlaneKey();
+}
+
+export function rotateControlPlaneKey(): {
+  publicKey: string;
+  privateKey: string;
+  fingerprint: string;
+} {
+  const db = getDb();
+  const generated = generateEd25519SshKeyPair('nexus-control-plane');
+  const upsert = db.prepare(
+    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  );
+  upsert.run('controlPlanePublicKey', generated.publicKeyOpenSsh);
+  upsert.run('controlPlanePrivateKeyEnc', encryptSecret(generated.privateKeyPem));
+  upsert.run('controlPlaneKeyFingerprint', generated.fingerprint);
+
+  addSystemLog('info', 'security', `Control-plane Ed25519 key ready (${generated.fingerprint}).`);
+  return {
+    publicKey: generated.publicKeyOpenSsh,
+    privateKey: generated.privateKeyPem,
+    fingerprint: generated.fingerprint,
+  };
+}
+

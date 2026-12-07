@@ -1,0 +1,15 @@
+services:
+  nexus-panel:
+    build: .
+    container_name: nexus-connect
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - NODE_ENV=production
+      - PORT=3000

@@ -1,0 +1,25 @@
+# Dependencies & Build Artifacts
+node_modules/
+build/
+dist/
+coverage/
+
+# Runtime Database & Encrypted Vault Data (NEVER commit)
+data/
+*.sqlite
+*.sqlite3
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs & OS Files
+*.log
+.DS_Store
+Thumbs.db
