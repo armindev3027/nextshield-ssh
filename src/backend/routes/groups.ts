@@ -1,7 +1,14 @@
 import { Router } from 'express';
 import { addSystemLog, getDb } from '../db';
+import { decryptSecret } from '../crypto';
 import { sanitizeText } from '../validators';
 import { requireAdmin } from '../middleware/auth';
+import { BatchSyncUserSpec, computeGroupServerDiff } from '../domain/rules';
+import { ServerRecord } from '../services/NodeExecutor';
+import {
+  executeBatchUserSyncAcrossServers,
+  executeUserSyncAcrossServers,
+} from '../services/SyncQueue';
 
 const router = Router();
 
@@ -35,7 +42,7 @@ router.post('/', requireAdmin, (req, res) => {
   }
 
   const cleanIds = Array.isArray(serverIds)
-    ? serverIds.map(Number).filter(n => Number.isInteger(n) && n > 0)
+    ? Array.from(new Set(serverIds.map(Number).filter(n => Number.isInteger(n) && n > 0)))
     : [];
 
   try {
@@ -53,7 +60,7 @@ router.post('/', requireAdmin, (req, res) => {
   }
 });
 
-router.put('/:id', requireAdmin, (req, res) => {
+router.put('/:id', requireAdmin, async (req, res) => {
   const groupId = Number(req.params.id);
   const db = getDb();
   const existing = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId) as any;
@@ -65,9 +72,10 @@ router.put('/:id', requireAdmin, (req, res) => {
   const { name, description, serverIds } = req.body || {};
   const cleanName = name !== undefined ? sanitizeText(name, 80) : existing.name;
   const cleanDesc = description !== undefined ? sanitizeText(description, 200) : existing.description;
-  const cleanIds = Array.isArray(serverIds)
-    ? serverIds.map(Number).filter(n => Number.isInteger(n) && n > 0)
-    : JSON.parse(existing.server_ids || '[]');
+  const oldIds: number[] = JSON.parse(existing.server_ids || '[]');
+  const cleanIds: number[] = Array.isArray(serverIds)
+    ? Array.from(new Set(serverIds.map(Number).filter(n => Number.isInteger(n) && n > 0)))
+    : oldIds;
 
   db.prepare('UPDATE groups SET name = ?, description = ?, server_ids = ? WHERE id = ?').run(
     cleanName,
@@ -76,23 +84,81 @@ router.put('/:id', requireAdmin, (req, res) => {
     groupId
   );
 
+  // Sync affected pool users onto added nodes and remove them from removed nodes
+  const { added, removed } = computeGroupServerDiff(oldIds, cleanIds);
+  if (added.length > 0 || removed.length > 0) {
+    const poolUsers = db.prepare('SELECT * FROM users WHERE group_id = ?').all(groupId) as any[];
+    if (poolUsers.length > 0) {
+      const allServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+      const addedServers = allServers.filter(s => added.includes(s.id));
+      const removedServers = allServers.filter(s => removed.includes(s.id));
+
+      if (addedServers.length > 0) {
+        const batch: Array<{ userId: number; spec: BatchSyncUserSpec }> = [];
+        for (const u of poolUsers) {
+          const pass = decryptSecret(u.encrypted_tunnel_password);
+          if (!pass) continue;
+          batch.push({
+            userId: u.id,
+            spec: {
+              username: u.username,
+              password: pass,
+              expiresAt: u.expires_at,
+              maxConnections: u.max_connections,
+              quotaBytes: u.quota_bytes,
+              locked: u.status !== 'active',
+            },
+          });
+        }
+        await executeBatchUserSyncAcrossServers(addedServers, batch);
+      }
+
+      if (removedServers.length > 0) {
+        for (const u of poolUsers) {
+          await executeUserSyncAcrossServers(removedServers, 'delete_user', {
+            userId: u.id,
+            username: u.username,
+          });
+        }
+      }
+    }
+  }
+
   const row = db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
-  addSystemLog('info', 'groups', `Node group '${cleanName}' updated.`);
+  addSystemLog(
+    'info',
+    'groups',
+    `Node group '${cleanName}' updated (+${added.length} / -${removed.length} nodes synced).`
+  );
   res.json({ group: serializeGroup(row) });
 });
 
-router.delete('/:id', requireAdmin, (req, res) => {
+router.delete('/:id', requireAdmin, async (req, res) => {
   const groupId = Number(req.params.id);
   const db = getDb();
-  const existing = db.prepare('SELECT id, name FROM groups WHERE id = ?').get(groupId) as any;
+  const existing = db.prepare('SELECT id, name, server_ids FROM groups WHERE id = ?').get(groupId) as any;
   if (!existing) {
     res.status(404).json({ error: 'Group not found' });
     return;
   }
 
+  const oldIds: number[] = JSON.parse(existing.server_ids || '[]');
+  const poolUsers = db.prepare('SELECT id, username FROM users WHERE group_id = ?').all(groupId) as any[];
+
+  if (oldIds.length > 0 && poolUsers.length > 0) {
+    const allServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+    const groupServers = allServers.filter(s => oldIds.includes(s.id));
+    for (const u of poolUsers) {
+      await executeUserSyncAcrossServers(groupServers, 'delete_user', {
+        userId: u.id,
+        username: u.username,
+      });
+    }
+  }
+
   db.prepare('UPDATE users SET group_id = NULL WHERE group_id = ?').run(groupId);
   db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
-  addSystemLog('warn', 'groups', `Node group '${existing.name}' deleted.`);
+  addSystemLog('warn', 'groups', `Node group '${existing.name}' deleted (${poolUsers.length} user(s) detached).`);
   res.json({ success: true });
 });
 

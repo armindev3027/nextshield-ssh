@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import fs from 'fs';
-import { decryptSecret, encryptSecret, generateEd25519SshKeyPair } from './crypto';
+import { decryptSecret, encryptSecret, generateEd25519SshKeyPair, isVaultSecretConfigured } from './crypto';
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -22,6 +22,12 @@ function getTableCount(db: DatabaseSync, table: string): number {
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
 
+  if (process.env.NODE_ENV === 'production' && !isVaultSecretConfigured()) {
+    console.warn(
+      '[Security Warning] VAULT_SECRET is not set (>=16 chars). Encrypted node keys and tunnel passwords will not survive server restarts until VAULT_SECRET is configured.'
+    );
+  }
+
   const dbDir = path.join(process.cwd(), 'data');
   if (!fs.existsSync(dbDir)) {
     fs.mkdirSync(dbDir, { recursive: true });
@@ -29,7 +35,7 @@ export function getDb(): DatabaseSync {
 
   const dbPath = path.join(dbDir, 'database.sqlite');
   dbInstance = new DatabaseSync(dbPath);
-  dbInstance.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+  dbInstance.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
 
   // Detect legacy prototype schema and migrate cleanly
   const hasOldUsers = tableHasColumn(dbInstance, 'users', 'password') && !tableHasColumn(dbInstance, 'users', 'password_hash');
@@ -174,6 +180,7 @@ export function getDb(): DatabaseSync {
       udpgw_port INTEGER NOT NULL DEFAULT 7300,
       expires_at TEXT NOT NULL,
       used_at TEXT,
+      enrolled_server_id INTEGER,
       created_at TEXT NOT NULL
     );
 
@@ -192,7 +199,7 @@ export function getDb(): DatabaseSync {
     );
   `);
 
-  // Safe idempotent column migrations for multi-node health, latency & host key pinning
+  // Safe idempotent column migrations for multi-node health, latency, host key pinning & live enrollment status
   const serverColumnMigrations: Array<[string, string]> = [
     ['host_fingerprint', "TEXT NOT NULL DEFAULT ''"],
     ['consecutive_failures', 'INTEGER NOT NULL DEFAULT 0'],
@@ -206,6 +213,23 @@ export function getDb(): DatabaseSync {
       dbInstance.exec(`ALTER TABLE servers ADD COLUMN ${col} ${def}`);
     }
   }
+
+  if (!tableHasColumn(dbInstance, 'node_enrollments', 'enrolled_server_id')) {
+    dbInstance.exec('ALTER TABLE node_enrollments ADD COLUMN enrolled_server_id INTEGER');
+  }
+
+  // High-throughput production indexes
+  dbInstance.exec(`
+    CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id);
+    CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
+    CREATE INDEX IF NOT EXISTS idx_users_expires_at ON users(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_server_id ON sessions(server_id);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_subject ON auth_sessions(role, subject_id);
+    CREATE INDEX IF NOT EXISTS idx_sync_queue_retry ON node_sync_queue(next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_enrollments_expires ON node_enrollments(expires_at);
+  `);
 
   // Seed default panel settings cleanly if absent
   const defaultSettings: Record<string, string> = {
@@ -337,13 +361,16 @@ export function getOrCreateControlPlaneKey(): {
   return rotateControlPlaneKey();
 }
 
-export function rotateControlPlaneKey(): {
+export function saveControlPlaneKey(generated: {
+  publicKeyOpenSsh: string;
+  privateKeyPem: string;
+  fingerprint: string;
+}): {
   publicKey: string;
   privateKey: string;
   fingerprint: string;
 } {
   const db = getDb();
-  const generated = generateEd25519SshKeyPair('nexus-control-plane');
   const upsert = db.prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
   );
@@ -359,3 +386,11 @@ export function rotateControlPlaneKey(): {
   };
 }
 
+export function rotateControlPlaneKey(): {
+  publicKey: string;
+  privateKey: string;
+  fingerprint: string;
+} {
+  const generated = generateEd25519SshKeyPair('nexus-control-plane');
+  return saveControlPlaneKey(generated);
+}

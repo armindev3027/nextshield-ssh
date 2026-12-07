@@ -56,7 +56,8 @@ export function ClientDashboard() {
     setTimeout(() => setCopiedId(null), 1800);
   };
 
-  const subUrl = `${window.location.origin}/api/users/sub/${user.subToken}`;
+  const publicSubPageUrl = `${window.location.origin}/sub/${user.subToken}`;
+  const base64FeedUrl = `${window.location.origin}/api/users/sub/${user.subToken}?format=base64`;
 
   return (
     <div className="space-y-6">
@@ -111,7 +112,7 @@ export function ClientDashboard() {
                 {user.username} · {user.maxConnections} max devices · {user.groupName || 'Standard'}
               </p>
             </div>
-            <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 w-full sm:w-auto">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => copyText(buildSubscriptionCard(user, servers, lang), 'card')}
@@ -122,12 +123,21 @@ export function ClientDashboard() {
               </button>
               <button
                 type="button"
-                onClick={() => copyText(subUrl, 'sub')}
+                onClick={() => copyText(base64FeedUrl, 'feed')}
                 className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
               >
-                <Copy className="w-3.5 h-3.5" />
-                <span>{t('client.subLink')}</span>
+                {copiedId === 'feed' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                <span>{t('client.base64Feed')}</span>
               </button>
+              <a
+                href={publicSubPageUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>{t('client.publicSubPage')}</span>
+              </a>
             </div>
           </div>
 

@@ -1,13 +1,36 @@
 import crypto from 'crypto';
 
-// Runtime fallback secret if VAULT_SECRET is not provided in environment
+// Runtime fallback secret only when VAULT_SECRET is not configured in environment
 const runtimeFallbackSecret = crypto.randomBytes(32).toString('hex');
 
-function getVaultKey(): Buffer {
-  const source = process.env.VAULT_SECRET && process.env.VAULT_SECRET.trim().length >= 16
-    ? process.env.VAULT_SECRET.trim()
+// Cached derived vault key so scryptSync runs once per secret instead of per row
+let cachedSecretSource: string | null = null;
+let cachedVaultKey: Buffer | null = null;
+
+export function isVaultSecretConfigured(): boolean {
+  return Boolean(process.env.VAULT_SECRET && process.env.VAULT_SECRET.trim().length >= 16);
+}
+
+export function getVaultKey(): Buffer {
+  const source = isVaultSecretConfigured()
+    ? process.env.VAULT_SECRET!.trim()
     : runtimeFallbackSecret;
-  return crypto.scryptSync(source, 'nexus-connect-vault-v1', 32);
+
+  if (cachedVaultKey && cachedSecretSource === source) {
+    return cachedVaultKey;
+  }
+
+  cachedVaultKey = crypto.scryptSync(source, 'nexus-connect-vault-v1', 32);
+  cachedSecretSource = source;
+  return cachedVaultKey;
+}
+
+/**
+ * Reset vault key cache (useful when rotating VAULT_SECRET in tests).
+ */
+export function resetVaultKeyCache(): void {
+  cachedSecretSource = null;
+  cachedVaultKey = null;
 }
 
 /**
@@ -38,7 +61,7 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 /**
  * Encrypt sensitive credentials (SSH private keys, node passwords, tunnel passwords)
- * using AES-256-GCM before persisting to SQLite.
+ * using versioned AES-256-GCM (v1:iv:tag:ciphertext) with cached derived key.
  */
 export function encryptSecret(plaintext: string): string {
   if (!plaintext) return '';
@@ -47,18 +70,29 @@ export function encryptSecret(plaintext: string): string {
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+  return `v1:${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
 /**
- * Decrypt a previously AES-256-GCM encrypted secret.
+ * Decrypt a versioned (v1:iv:tag:data) or legacy (iv:tag:data) AES-256-GCM secret.
  */
 export function decryptSecret(ciphertext: string | null | undefined): string {
   if (!ciphertext || !ciphertext.includes(':')) return '';
   const parts = ciphertext.split(':');
-  if (parts.length !== 3) return '';
+
+  let ivHex: string;
+  let tagHex: string;
+  let dataHex: string;
+
+  if (parts.length === 4 && parts[0] === 'v1') {
+    [, ivHex, tagHex, dataHex] = parts;
+  } else if (parts.length === 3) {
+    [ivHex, tagHex, dataHex] = parts;
+  } else {
+    return '';
+  }
+
   try {
-    const [ivHex, tagHex, dataHex] = parts;
     const key = getVaultKey();
     const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
     decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
@@ -93,7 +127,7 @@ export function generateSafePassword(length = 12): string {
 }
 
 /**
- * Compute SHA-256 hex digest (used for hashing one-time node enrollment tokens).
+ * Compute SHA-256 hex digest (used for hashing session & one-time node enrollment tokens).
  */
 export function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
@@ -112,7 +146,6 @@ export function generateEd25519SshKeyPair(comment = 'nexus-control-plane'): {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
   const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
-  // Last 32 bytes of Ed25519 SPKI DER are the raw public key bytes
   const rawPub = spkiDer.subarray(spkiDer.length - 32);
 
   const keyType = Buffer.from('ssh-ed25519', 'ascii');
@@ -131,4 +164,3 @@ export function generateEd25519SshKeyPair(comment = 'nexus-control-plane'): {
 
   return { privateKeyPem, publicKeyOpenSsh, fingerprint };
 }
-

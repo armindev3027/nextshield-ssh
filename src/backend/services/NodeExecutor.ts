@@ -14,6 +14,12 @@ import {
   ManagedProtocol,
   ProtocolAction,
 } from '../validators';
+import {
+  BatchSyncUserSpec,
+  buildBatchUserSyncScript,
+  computeNetworkMbps,
+  NetByteSample,
+} from '../domain/rules';
 
 const execAsync = promisify(exec);
 
@@ -107,6 +113,7 @@ export interface ParsedSession {
 
 class NodeExecutor {
   private pool: Map<number, NodeSSH> = new Map();
+  private netSamples: Map<number, NetByteSample> = new Map();
   private readonly isRealUbuntuRoot: boolean;
 
   constructor() {
@@ -279,12 +286,148 @@ class NodeExecutor {
       conn.dispose();
       this.pool.delete(serverId);
     }
+    this.netSamples.delete(serverId);
   }
 
   public disposeAll(): void {
     for (const [id, conn] of this.pool.entries()) {
       conn.dispose();
       this.pool.delete(id);
+    }
+    this.netSamples.clear();
+  }
+
+  /**
+   * Append a new control-plane public key to /root/.ssh/authorized_keys (Phase 1 of safe key rotation).
+   */
+  public async installControlKey(server: ServerRecord, publicKey: string): Promise<ExecResult> {
+    const pubB64 = Buffer.from(publicKey.trim(), 'utf8').toString('base64');
+    const script = [
+      'mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys',
+      `NEW_KEY="$(printf '%s' '${pubB64}' | base64 -d)"`,
+      `grep -qxF "$NEW_KEY" /root/.ssh/authorized_keys || printf '%s\\n' "$NEW_KEY" >> /root/.ssh/authorized_keys`,
+    ].join(' && ');
+    return this.run(server, script);
+  }
+
+  /**
+   * Remove a superseded control-plane public key from /root/.ssh/authorized_keys (Phase 2 of safe key rotation).
+   */
+  public async removeControlKey(server: ServerRecord, oldPublicKey: string): Promise<ExecResult> {
+    const oldB64 = Buffer.from(oldPublicKey.trim(), 'utf8').toString('base64');
+    const script = [
+      `if [ -f /root/.ssh/authorized_keys ]; then`,
+      `OLD_KEY="$(printf '%s' '${oldB64}' | base64 -d)";`,
+      `TMP_AK="$(mktemp /tmp/nexus-ak-XXXXXX)";`,
+      `grep -vxF "$OLD_KEY" /root/.ssh/authorized_keys > "$TMP_AK" || true;`,
+      `mv "$TMP_AK" /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys;`,
+      `fi`,
+    ].join(' ');
+    return this.run(server, script);
+  }
+
+  /**
+   * Direct panel-initiated SSH bootstrap for a fresh Ubuntu VPS (no terminal paste required).
+   * Connects once via temporary password or custom key, installs the panel Ed25519 key,
+   * runs setup-node.sh with the requested ports, and returns the pinned host fingerprint + OS info.
+   */
+  public async bootstrapRemoteNode(params: {
+    ip: string;
+    sshPort: number;
+    sshUsername: string;
+    authType: 'password' | 'key';
+    secret: string;
+    controlPublicKey: string;
+    setupScriptB64: string;
+    ports: {
+      sshPort: number;
+      dropbearPort: number;
+      wsPort: number;
+      stunnelPort: number;
+      udpgwPort: number;
+    };
+  }): Promise<{
+    ok: boolean;
+    sandbox: boolean;
+    hostFingerprint: string;
+    osInfo: string;
+    latencyMs: number;
+    error?: string;
+  }> {
+    const started = Date.now();
+    const ssh = new NodeSSH();
+    let observedFp = '';
+
+    try {
+      const connectOpts: Record<string, unknown> = {
+        host: params.ip,
+        port: params.sshPort || 22,
+        username: params.sshUsername || 'root',
+        readyTimeout: 10000,
+        hostHash: 'sha256',
+        hostVerifier: (hashValue: string) => {
+          observedFp = this.formatHostFingerprint(hashValue);
+          return true;
+        },
+      };
+
+      if (params.authType === 'key') {
+        connectOpts.privateKey = params.secret;
+      } else {
+        connectOpts.password = params.secret;
+      }
+
+      await ssh.connect(connectOpts as any);
+
+      const pubKeyB64 = Buffer.from(params.controlPublicKey.trim(), 'utf8').toString('base64');
+      const bootstrapCmd = [
+        'set -euo pipefail',
+        'mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys',
+        `PUB_KEY="$(printf '%s' '${pubKeyB64}' | base64 -d)"`,
+        `grep -qxF "$PUB_KEY" /root/.ssh/authorized_keys || printf '%s\\n' "$PUB_KEY" >> /root/.ssh/authorized_keys`,
+        `TMP_SETUP="$(mktemp /tmp/nexus-setup-XXXXXX.sh)"`,
+        `trap 'rm -f "$TMP_SETUP"' EXIT`,
+        `printf '%s' '${params.setupScriptB64}' | base64 -d > "$TMP_SETUP"`,
+        `chmod +x "$TMP_SETUP"`,
+        `bash "$TMP_SETUP" --ssh-port ${Number(params.ports.sshPort)} --dropbear-port ${Number(params.ports.dropbearPort)} --ws-port ${Number(params.ports.wsPort)} --stunnel-port ${Number(params.ports.stunnelPort)} --udpgw-port ${Number(params.ports.udpgwPort)}`,
+        `OS_INFO="$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"`,
+        `printf 'NEXUS_OS=%s\\n' "$OS_INFO"`,
+      ].join('\n');
+
+      const execRes = await ssh.execCommand(bootstrapCmd);
+      ssh.dispose();
+
+      if (execRes.code !== 0) {
+        return {
+          ok: false,
+          sandbox: false,
+          hostFingerprint: observedFp,
+          osInfo: '',
+          latencyMs: Math.max(1, Date.now() - started),
+          error: (execRes.stderr || execRes.stdout || 'Bootstrap script failed').slice(-300),
+        };
+      }
+
+      const osMatch = execRes.stdout.match(/NEXUS_OS=(.+)/);
+      const osInfo = osMatch ? osMatch[1].trim() : 'Ubuntu Linux';
+
+      return {
+        ok: true,
+        sandbox: false,
+        hostFingerprint: observedFp,
+        osInfo,
+        latencyMs: Math.max(1, Date.now() - started),
+      };
+    } catch (err: any) {
+      ssh.dispose();
+      return {
+        ok: false,
+        sandbox: !this.isRealUbuntuRoot,
+        hostFingerprint: observedFp,
+        osInfo: '',
+        latencyMs: Math.max(1, Date.now() - started),
+        error: err?.message || 'SSH bootstrap connection failed',
+      };
     }
   }
 
@@ -418,6 +561,47 @@ class NodeExecutor {
     return this.run(server, script);
   }
 
+  /**
+   * High-speed batched user provisioning: syncs up to 50 users per SSH round-trip
+   * using a single atomic chpasswd + metadata script built by buildBatchUserSyncScript.
+   */
+  public async syncUsersBatch(
+    server: ServerRecord,
+    users: BatchSyncUserSpec[],
+    chunkSize = 50
+  ): Promise<{ ok: boolean; syncedCount: number; failedCount: number; sandbox: boolean; stderr: string }> {
+    if (users.length === 0) {
+      return { ok: true, syncedCount: 0, failedCount: 0, sandbox: !this.isRealUbuntuRoot, stderr: '' };
+    }
+
+    let syncedCount = 0;
+    let failedCount = 0;
+    let lastStderr = '';
+    let anySandbox = false;
+
+    for (let i = 0; i < users.length; i += chunkSize) {
+      const chunk = users.slice(i, i + chunkSize);
+      const script = buildBatchUserSyncScript(chunk);
+      const res = await this.run(server, script);
+      if (res.sandbox) anySandbox = true;
+      if (res.ok) {
+        syncedCount += chunk.length;
+      } else {
+        failedCount += chunk.length;
+        lastStderr = res.stderr || 'Batch sync command failed';
+        break;
+      }
+    }
+
+    return {
+      ok: failedCount === 0,
+      syncedCount,
+      failedCount,
+      sandbox: anySandbox,
+      stderr: lastStderr,
+    };
+  }
+
   public async deleteUser(server: ServerRecord, username: string): Promise<ExecResult> {
     if (!isValidLinuxUsername(username)) {
       throw new Error('Invalid Linux username format');
@@ -457,13 +641,14 @@ class NodeExecutor {
       `RAM=$(free -m | awk 'NR==2 {printf "%.1f", $3*100/$2}')`,
       `DISK=$(df -P / | awk 'NR==2 {gsub("%","",$5); print $5}')`,
       `UP=$(uptime -p 2>/dev/null || echo 'up')`,
+      `NET_BYTES=$(awk 'NR>2 && $1 !~ /^lo:/ {rx+=$2; tx+=$10} END {printf "%.0f:%.0f", rx, tx}' /proc/net/dev 2>/dev/null || echo '0:0')`,
       `SVC_SSH=$(systemctl is-active ssh 2>/dev/null || systemctl is-active sshd 2>/dev/null || echo inactive)`,
       `SVC_DB=$(systemctl is-active dropbear 2>/dev/null || echo not-installed)`,
       `SVC_UDP=$(systemctl is-active badvpn 2>/dev/null || echo not-installed)`,
       `SVC_WS=$(systemctl is-active nexus-ws 2>/dev/null || echo not-installed)`,
       `SVC_ST=$(systemctl is-active stunnel4 2>/dev/null || echo not-installed)`,
       `SVC_F2B=$(systemctl is-active fail2ban 2>/dev/null || echo not-installed)`,
-      `echo "$CPU|$RAM|$DISK|$UP|$SVC_SSH|$SVC_DB|$SVC_UDP|$SVC_WS|$SVC_ST|$SVC_F2B"`,
+      `echo "$CPU|$RAM|$DISK|$UP|$SVC_SSH|$SVC_DB|$SVC_UDP|$SVC_WS|$SVC_ST|$SVC_F2B|$NET_BYTES"`,
     ].join('; ');
 
     const started = Date.now();
@@ -533,13 +718,23 @@ class NodeExecutor {
       return 'inactive';
     };
 
+    const [rxRaw, txRaw] = (parts[10] || '0:0').split(':');
+    const currentSample: NetByteSample = {
+      rxBytes: Number(rxRaw) || 0,
+      txBytes: Number(txRaw) || 0,
+      timestampMs: Date.now(),
+    };
+    const prevSample = this.netSamples.get(server.id);
+    const { networkInMbps, networkOutMbps } = computeNetworkMbps(prevSample, currentSample);
+    this.netSamples.set(server.id, currentSample);
+
     return {
       cpuUsage: Number.isFinite(parseFloat(parts[0])) ? Number(parseFloat(parts[0]).toFixed(1)) : 0,
       ramUsage: Number.isFinite(parseFloat(parts[1])) ? Number(parseFloat(parts[1]).toFixed(1)) : 0,
       diskUsage: Number.isFinite(parseFloat(parts[2])) ? Number(parseFloat(parts[2]).toFixed(1)) : 0,
       uptime: parts[3] || 'up',
-      networkIn: 0,
-      networkOut: 0,
+      networkIn: networkInMbps,
+      networkOut: networkOutMbps,
       services: {
         openssh: normSvc(parts[4]),
         dropbear: normSvc(parts[5]),
@@ -555,24 +750,30 @@ class NodeExecutor {
   }
 
   public async readLiveSessions(server: ServerRecord): Promise<{ sessions: ParsedSession[]; sandbox: boolean }> {
-    // Parse active sshd and dropbear child processes and resolve remote peer IPs via ss -tnp
+    // Parse active sshd and dropbear user sessions while deduplicating OpenSSH privilege-separation children
     const cmd = [
       `python3 -c '`,
       `import re, subprocess;`,
-      `ps = subprocess.check_output(["ps", "-eo", "pid=,user=,args="], text=True, stderr=subprocess.DEVNULL);`,
+      `ps = subprocess.check_output(["ps", "-eo", "pid=,ppid=,user=,args="], text=True, stderr=subprocess.DEVNULL);`,
       `ss = subprocess.check_output(["ss", "-tnp"], text=True, stderr=subprocess.DEVNULL) if subprocess.call(["which", "ss"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 else "";`,
       `ip_by_pid = {};`,
       `for line in ss.splitlines():`,
       `  m = re.search(r"ESTAB\\s+\\d+\\s+\\d+\\s+\\S+\\s+(\\S+):\\d+\\s+.*pid=(\\d+)", line);`,
       `  if m: ip_by_pid[m.group(2)] = m.group(1).strip("[]");`,
+      `seen = set();`,
       `for line in ps.splitlines():`,
-      `  parts = line.strip().split(None, 2);`,
-      `  if len(parts) < 3: continue;`,
-      `  pid, usr, args = parts;`,
+      `  parts = line.strip().split(None, 3);`,
+      `  if len(parts) < 4: continue;`,
+      `  pid, ppid, usr, args = parts;`,
       `  if usr == "root": continue;`,
       `  if args.startswith("sshd:") or "dropbear" in args:`,
+      `    if "[priv]" in args or "[net]" in args: continue;`,
       `    proto = "dropbear" if "dropbear" in args else "openssh";`,
-      `    print(f"{pid}|{usr}|{ip_by_pid.get(pid, \\"Connected\\")}|{proto}");`,
+      `    peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or "Connected";`,
+      `    key = (usr, ppid, proto);`,
+      `    if key in seen: continue;`,
+      `    seen.add(key);`,
+      `    print(f"{pid}|{usr}|{peer}|{proto}");`,
       `'`,
     ].join(' ');
     const res = await this.run(server, cmd);
@@ -658,8 +859,14 @@ class NodeExecutor {
           `printf 'Port %d\\nAllowTcpForwarding yes\\nTCPKeepAlive yes\\nMaxStartups 100:30:500\\nMaxSessions 100\\n' ${port} > /etc/ssh/sshd_config.d/99-nexus.conf`,
           `printf '[Socket]\\nListenStream=\\nListenStream=%d\\n' ${port} > /etc/systemd/system/ssh.socket.d/override.conf`,
           `sshd -t`,
+          `if [ -f /etc/systemd/system/nexus-ws.service ]; then sed -i 's/--target 127\\.0\\.0\\.1:[0-9]\\+/--target 127.0.0.1:${port}/' /etc/systemd/system/nexus-ws.service; fi`,
+          `if [ -f /etc/stunnel/stunnel.conf ]; then sed -i 's/^connect = 127\\.0\\.0\\.1:.*/connect = 127.0.0.1:${port}/' /etc/stunnel/stunnel.conf; fi`,
+          `if [ -f /etc/fail2ban/jail.local ]; then sed -i 's/^port = .*/port = ${port}/' /etc/fail2ban/jail.local; fi`,
           `systemctl daemon-reload`,
           `(systemctl restart ssh.socket && systemctl restart ssh) || systemctl restart sshd`,
+          `systemctl is-active nexus-ws >/dev/null 2>&1 && systemctl restart nexus-ws || true`,
+          `systemctl is-active stunnel4 >/dev/null 2>&1 && systemctl restart stunnel4 || true`,
+          `systemctl is-active fail2ban >/dev/null 2>&1 && systemctl restart fail2ban || true`,
           `if command -v ufw >/dev/null 2>&1; then ufw allow ${port}/tcp || true; fi`,
         ].join(' && ');
         return this.run(server, script);

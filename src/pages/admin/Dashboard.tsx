@@ -91,6 +91,37 @@ export function AdminDashboard() {
         </div>
       )}
 
+      {overview && overview.hostExecutionEnabled && overview.vaultSecretConfigured === false && (
+        <div className="flex items-start gap-3 px-4 py-3 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span className="leading-relaxed">
+            {lang === 'fa'
+              ? 'هشدار امنیتی پروداکشن: متغیر VAULT_SECRET در فایل .env تنظیم نشده است و کلید رمزنگاری روی دیسک ذخیره شده است. برای امنیت حداکثری، یک کلید ۳۲ بایتی در .env قرار دهید.'
+              : 'Production security notice: VAULT_SECRET is not set in .env (using local disk fallback key). Configure a strong 32-byte VAULT_SECRET in .env for production hardening.'}
+          </span>
+        </div>
+      )}
+
+      {overview && (overview.pendingSyncCount || 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-800 dark:text-amber-300">
+          <div className="flex items-center gap-2.5">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {lang === 'fa'
+                ? `${overview.pendingSyncCount} عملیات همگام‌سازی کاربر در صف انتظار بازیابی نودها قرار دارد.`
+                : `${overview.pendingSyncCount} queued user sync operation(s) awaiting node recovery.`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/admin/servers')}
+            className="font-semibold underline whitespace-nowrap"
+          >
+            {t('nav.servers')}
+          </button>
+        </div>
+      )}
+
       {/* Top KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {kpis.map((item, idx) => {
@@ -99,7 +130,10 @@ export function AdminDashboard() {
             <Card key={idx} className="p-5 flex items-start justify-between gap-4">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{item.label}</p>
-                <p className="text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50 mt-2 font-mono tabular-nums">
+                <p
+                  dir="ltr"
+                  className="text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50 mt-2 font-mono tabular-nums inline-block"
+                >
                   {item.value}
                 </p>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">{item.sub}</p>

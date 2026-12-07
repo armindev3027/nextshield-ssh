@@ -1,8 +1,15 @@
 import { Router } from 'express';
 import { addSystemLog, getAllSettings, getDb } from '../db';
-import { decryptSecret, generateSecureToken, hashPassword, verifyPassword } from '../crypto';
+import { decryptSecret, generateSecureToken, hashPassword, sha256Hex, verifyPassword } from '../crypto';
 import { isValidAdminUsername, isValidPassword } from '../validators';
-import { loginRateLimit, requireAdmin, requireAuth } from '../middleware/auth';
+import {
+  clearSessionCookie,
+  loginRateLimit,
+  requireAdmin,
+  requireAuth,
+  SESSION_TTL_SECONDS,
+  setSessionCookie,
+} from '../middleware/auth';
 import crypto from 'crypto';
 
 const router = Router();
@@ -31,13 +38,14 @@ function getAdminCount(): number {
 
 function createAuthSession(role: 'admin' | 'client', subjectId: number, username: string): string {
   const db = getDb();
-  const token = generateSecureToken(32);
+  const rawToken = generateSecureToken(32);
+  const tokenHash = sha256Hex(rawToken);
   const now = new Date();
-  const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const expires = new Date(now.getTime() + SESSION_TTL_SECONDS * 1000);
   db.prepare(
     'INSERT INTO auth_sessions (token, role, subject_id, username, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(token, role, subjectId, username, expires.toISOString(), now.toISOString());
-  return token;
+  ).run(tokenHash, role, subjectId, username, expires.toISOString(), now.toISOString());
+  return rawToken;
 }
 
 // Public status endpoint for first-run bootstrap detection & branding only (zero internal stack disclosure)
@@ -98,6 +106,7 @@ router.post('/bootstrap', loginRateLimit, (req, res) => {
 
     const adminId = Number(result.lastInsertRowid);
     const token = createAuthSession('admin', adminId, cleanUser);
+    setSessionCookie(req, res, token);
     addSystemLog('info', 'auth', `Initial administrator account '${cleanUser}' claimed.`);
 
     res.status(201).json({
@@ -136,6 +145,7 @@ router.post('/login', loginRateLimit, (req, res) => {
   if (envAdmin && cleanUser === envAdmin.username) {
     if (timingSafeStringEqual(password, envAdmin.password)) {
       const token = createAuthSession('admin', 0, cleanUser);
+      setSessionCookie(req, res, token);
       addSystemLog('info', 'auth', `Admin '${cleanUser}' signed in.`);
       res.json({
         token,
@@ -159,6 +169,7 @@ router.post('/login', loginRateLimit, (req, res) => {
       return;
     }
     const token = createAuthSession('admin', admin.id, admin.username);
+    setSessionCookie(req, res, token);
     addSystemLog('info', 'auth', `Admin '${admin.username}' signed in.`);
     res.json({
       token,
@@ -174,6 +185,7 @@ router.post('/login', loginRateLimit, (req, res) => {
 
   if (client && verifyPassword(password, client.password_hash)) {
     const token = createAuthSession('client', client.id, client.username);
+    setSessionCookie(req, res, token);
     res.json({
       token,
       user: {
@@ -195,10 +207,21 @@ router.post('/login', loginRateLimit, (req, res) => {
 
 router.post('/logout', requireAuth, (req, res) => {
   const db = getDb();
-  if (req.auth?.token) {
-    db.prepare('DELETE FROM auth_sessions WHERE token = ?').run(req.auth.token);
+  if (req.auth?.tokenHash) {
+    db.prepare('DELETE FROM auth_sessions WHERE token = ?').run(req.auth.tokenHash);
   }
+  clearSessionCookie(req, res);
   res.json({ success: true });
+});
+
+// Revoke all other sessions for the current administrator
+router.post('/logout-all', requireAdmin, (req, res) => {
+  const db = getDb();
+  const result = db
+    .prepare("DELETE FROM auth_sessions WHERE role = 'admin' AND subject_id = ? AND token != ?")
+    .run(req.auth!.subjectId, req.auth!.tokenHash);
+  addSystemLog('info', 'auth', `Admin '${req.auth!.username}' revoked ${result.changes} other session(s).`);
+  res.json({ success: true, revoked: result.changes });
 });
 
 // Returns current authenticated user profile (plus full portal snapshot for clients)
@@ -226,7 +249,7 @@ router.get('/me', requireAuth, (req, res) => {
 
   const allServers = db.prepare(`
     SELECT id, name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
-           enable_dropbear, enable_ws, enable_stunnel, enable_udpgw, custom_config, status, services_status
+           enable_dropbear, enable_ws, enable_stunnel, enable_udpgw, custom_config, status, latency_ms, services_status
     FROM servers
   `).all() as any[];
 
@@ -249,6 +272,7 @@ router.get('/me', requireAuth, (req, res) => {
       enableUdpGw: Boolean(s.enable_udpgw),
       customConfig: s.custom_config || '',
       status: s.status,
+      latencyMs: Number(s.latency_ms || 0),
       servicesStatus: JSON.parse(s.services_status || '{}'),
     }));
 
@@ -289,7 +313,7 @@ router.get('/me', requireAuth, (req, res) => {
   });
 });
 
-// Admin password change
+// Admin password change (revokes all other active admin sessions automatically)
 router.post('/change-password', requireAdmin, (req, res) => {
   if (getEnvAdminCredentials()) {
     res.status(400).json({ error: 'Password cannot be changed in this mode.' });
@@ -313,7 +337,11 @@ router.post('/change-password', requireAdmin, (req, res) => {
   }
 
   db.prepare('UPDATE admins SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), admin.id);
-  addSystemLog('info', 'auth', `Admin '${admin.username}' updated password.`);
+  db.prepare("DELETE FROM auth_sessions WHERE role = 'admin' AND subject_id = ? AND token != ?").run(
+    admin.id,
+    req.auth!.tokenHash
+  );
+  addSystemLog('info', 'auth', `Admin '${admin.username}' updated password and revoked other sessions.`);
   res.json({ success: true });
 });
 

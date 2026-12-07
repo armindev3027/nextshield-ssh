@@ -31,10 +31,12 @@ export async function apiRequest<T = any>(
     method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
     body?: unknown;
     skipAuth?: boolean;
+    silent?: boolean;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'NexusConnect',
   };
 
   if (options.body !== undefined) {
@@ -50,6 +52,7 @@ export async function apiRequest<T = any>(
     res = await fetch(path, {
       method: options.method || 'GET',
       headers,
+      credentials: 'same-origin',
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
   } catch (networkErr: any) {
@@ -57,7 +60,7 @@ export async function apiRequest<T = any>(
     throw new ApiError(localizeApiError(raw, 0), 0, raw);
   }
 
-  if (res.status === 401 && !options.skipAuth) {
+  if (res.status === 401 && !options.skipAuth && !options.silent) {
     memoryAuthToken = null;
     onUnauthorizedCallback?.();
   }

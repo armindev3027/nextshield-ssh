@@ -38,7 +38,7 @@ export function ProgressBar({
     <div className="space-y-1.5">
       <div className="flex items-center justify-between text-xs">
         <span className="font-medium text-zinc-600 dark:text-zinc-400">{label}</span>
-        <span className="font-mono tabular-nums text-zinc-900 dark:text-zinc-100">
+        <span dir="ltr" className="font-mono tabular-nums text-zinc-900 dark:text-zinc-100">
           {secondaryLabel || `${value}${unit} / ${max}${unit}`}
         </span>
       </div>

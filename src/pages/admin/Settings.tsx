@@ -5,7 +5,7 @@ import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
 import { apiRequest } from '../../lib/api';
 import { formatDateTime } from '../../lib/format';
-import { ControlPlaneKeyInfo } from '../../types';
+import { ControlPlaneKeyInfo, KeyRotationResult } from '../../types';
 import {
   Save,
   Shield,
@@ -17,6 +17,7 @@ import {
   Ban,
   Copy,
   RefreshCw,
+  LogOut,
 } from 'lucide-react';
 
 type TabKey = 'general' | 'security' | 'announcements' | 'backup' | 'password';
@@ -44,6 +45,7 @@ export function AdminSettings() {
     unbanIp,
     applySecurityPolicy,
     changeAdminPassword,
+    logoutAllAdminSessions,
     exportBackup,
     restoreBackup,
   } = useApp();
@@ -139,18 +141,37 @@ export function AdminSettings() {
   const handleRotateControlKey = async () => {
     setBusy(true);
     try {
-      const next = await apiRequest<ControlPlaneKeyInfo>('/api/servers/control-key/rotate', {
+      const next = await apiRequest<KeyRotationResult>('/api/servers/control-key/rotate', {
         method: 'POST',
       });
-      setControlKey(next);
+      setControlKey({ publicKey: next.publicKey, fingerprint: next.fingerprint });
       setConfirmRotate(false);
+      const updatedCount = next.updatedNodes?.length || 0;
+      const failedCount = next.failedNodes?.length || 0;
       notify(
         lang === 'fa'
-          ? 'کلید Ed25519 پنل چرخش یافت. کلید عمومی جدید را روی نودهای ریموت بروزرسانی کنید.'
-          : 'Control-plane Ed25519 key rotated. Update authorized_keys on remote nodes.'
+          ? `کلید Ed25519 با موفقیت چرخش یافت (${updatedCount} نود به‌صورت خودکار بروزرسانی شد${failedCount > 0 ? `، ${failedCount} نود ناموفق` : ''}).`
+          : `Ed25519 key rotated safely (${updatedCount} node(s) auto-updated${failedCount > 0 ? `, ${failedCount} failed` : ''}).`,
+        failedCount > 0 ? 'info' : 'success'
       );
     } catch (err: any) {
       notify(err?.message || 'Key rotation failed', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleLogoutOtherDevices = async () => {
+    setBusy(true);
+    try {
+      await logoutAllAdminSessions();
+      notify(
+        lang === 'fa'
+          ? 'تمام نشست‌های مدیر در سایر دستگاه‌ها باطل شد.'
+          : 'All administrator sessions on other devices have been revoked.'
+      );
+    } catch (err: any) {
+      notify(err?.message || 'Failed to revoke sessions', 'error');
     } finally {
       setBusy(false);
     }
@@ -731,66 +752,86 @@ export function AdminSettings() {
       )}
 
       {activeTab === 'password' && (
-        <Card className="max-w-md">
-          <form onSubmit={handleChangePassword} className="space-y-4">
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2 pb-3 border-b border-zinc-200 dark:border-zinc-800">
-              <KeyRound className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-              <span>{t('settings.tabPassword')}</span>
-            </h2>
+        <div className="space-y-5 max-w-md">
+          <Card>
+            <form onSubmit={handleChangePassword} className="space-y-4">
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2 pb-3 border-b border-zinc-200 dark:border-zinc-800">
+                <KeyRound className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>{t('settings.tabPassword')}</span>
+              </h2>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                {lang === 'fa' ? 'رمز عبور فعلی' : 'Current Password'}
-              </label>
-              <input
-                required
-                type="password"
-                dir="ltr"
-                value={curPass}
-                onChange={e => setCurPass(e.target.value)}
-                className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
-              />
-            </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                  {lang === 'fa' ? 'رمز عبور فعلی' : 'Current Password'}
+                </label>
+                <input
+                  required
+                  type="password"
+                  dir="ltr"
+                  value={curPass}
+                  onChange={e => setCurPass(e.target.value)}
+                  className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
+                />
+              </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                {lang === 'fa' ? 'رمز عبور جدید' : 'New Password'}
-              </label>
-              <input
-                required
-                minLength={6}
-                type="password"
-                dir="ltr"
-                value={newPass}
-                onChange={e => setNewPass(e.target.value)}
-                className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
-              />
-            </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                  {lang === 'fa' ? 'رمز عبور جدید' : 'New Password'}
+                </label>
+                <input
+                  required
+                  minLength={6}
+                  type="password"
+                  dir="ltr"
+                  value={newPass}
+                  onChange={e => setNewPass(e.target.value)}
+                  className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
+                />
+              </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                {t('auth.confirmPassword')}
-              </label>
-              <input
-                required
-                minLength={6}
-                type="password"
-                dir="ltr"
-                value={confirmPass}
-                onChange={e => setConfirmPass(e.target.value)}
-                className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
-              />
-            </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                  {t('auth.confirmPassword')}
+                </label>
+                <input
+                  required
+                  minLength={6}
+                  type="password"
+                  dir="ltr"
+                  value={confirmPass}
+                  onChange={e => setConfirmPass(e.target.value)}
+                  className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
+                />
+              </div>
 
+              <button
+                type="submit"
+                disabled={busy}
+                className="h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium"
+              >
+                {t('common.save')}
+              </button>
+            </form>
+          </Card>
+
+          <Card className="space-y-3">
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              {t('settings.logoutOthers')}
+            </h3>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              {t('settings.logoutOthersDesc')}
+            </p>
             <button
-              type="submit"
+              type="button"
               disabled={busy}
-              className="h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium"
+              onClick={handleLogoutOtherDevices}
+              className="h-9 px-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
             >
-              {t('common.save')}
+              <LogOut className="w-3.5 h-3.5 text-amber-500" />
+              <span>{t('settings.logoutOthers')}</span>
             </button>
-          </form>
-        </Card>
+          </Card>
+        </div>
       )}
     </div>
   );

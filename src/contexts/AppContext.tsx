@@ -6,6 +6,7 @@ import {
   AuthStatusResponse,
   AuthUser,
   BannedIp,
+  BulkUserActionType,
   ClientPortalPayload,
   LiveSession,
   NodeGroup,
@@ -52,13 +53,21 @@ interface AppContextType {
   bootstrapAdmin: (username: string, password: string) => Promise<void>;
   login: (username: string, password: string) => Promise<AuthUser>;
   logout: () => Promise<void>;
+  logoutAllAdminSessions: () => Promise<{ revoked: number }>;
 
   createUser: (payload: Record<string, unknown>) => Promise<any>;
   bulkCreateUsers: (payload: Record<string, unknown>) => Promise<{ count: number; users: VpnUser[] }>;
+  bulkUserAction: (payload: {
+    userIds: number[];
+    action: BulkUserActionType;
+    days?: number;
+    groupId?: number | null;
+  }) => Promise<{ success: boolean; affected: number }>;
   updateUser: (id: number, payload: Record<string, unknown>) => Promise<void>;
   toggleUser: (id: number) => Promise<void>;
   resetUserUsage: (id: number) => Promise<void>;
   extendUser: (id: number, days: number) => Promise<void>;
+  rotateUserSubToken: (id: number) => Promise<VpnUser>;
   deleteUser: (id: number) => Promise<void>;
 
   createServer: (payload: Record<string, unknown>) => Promise<void>;
@@ -193,24 +202,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [settings.primaryColor]);
 
-  const refreshStatus = useCallback(async () => {
-    try {
-      const status = await apiRequest<AuthStatusResponse>('/api/auth/status', { skipAuth: true });
-      setAuthStatus(status);
-      if (status.branding) {
-        setSettings(prev => ({ ...prev, ...status.branding }));
-      }
-    } catch (err) {
-      console.error('[Auth Status Error]', err);
-    } finally {
-      setAuthLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
-
   const refreshAllAdminData = useCallback(async () => {
     setDataLoading(true);
     try {
@@ -239,6 +230,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const refreshUsersAndOverview = useCallback(async () => {
+    const [ov, usrs, lgs] = await Promise.all([
+      apiRequest<SystemOverview>('/api/system/overview'),
+      apiRequest<VpnUser[]>('/api/users'),
+      apiRequest<AppLog[]>('/api/system/logs'),
+    ]);
+    setOverview(ov);
+    setUsers(usrs);
+    setLogs(lgs);
+  }, []);
+
+  const refreshServersAndOverview = useCallback(async () => {
+    const [ov, srvs, grps, lgs] = await Promise.all([
+      apiRequest<SystemOverview>('/api/system/overview'),
+      apiRequest<Server[]>('/api/servers'),
+      apiRequest<NodeGroup[]>('/api/groups'),
+      apiRequest<AppLog[]>('/api/system/logs'),
+    ]);
+    setOverview(ov);
+    setServers(srvs);
+    setGroups(grps);
+    setLogs(lgs);
+  }, []);
+
   const refreshClientPortal = useCallback(async () => {
     setDataLoading(true);
     try {
@@ -249,6 +264,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const refreshStatus = useCallback(async () => {
+    try {
+      const status = await apiRequest<AuthStatusResponse>('/api/auth/status', { skipAuth: true });
+      setAuthStatus(status);
+      if (status.branding) {
+        setSettings(prev => ({ ...prev, ...status.branding }));
+      }
+      const isPublicSubRoute =
+        typeof window !== 'undefined' && window.location.pathname.startsWith('/sub/');
+      // Silently restore active HttpOnly cookie session across reloads
+      if (!status.needsBootstrap && !isPublicSubRoute) {
+        try {
+          const me = await apiRequest<any>('/api/auth/me', { silent: true });
+          if (me?.role === 'admin' && me?.user) {
+            setCurrentUser(me.user);
+            await refreshAllAdminData();
+          } else if (me?.role === 'client' && me?.user) {
+            setCurrentUser({
+              id: me.user.id,
+              username: me.user.username,
+              name: me.user.name,
+              role: 'client',
+            });
+            setClientPortal(me);
+          }
+        } catch {
+          // No active session cookie — stay logged out cleanly
+        }
+      }
+    } catch (err) {
+      console.error('[Auth Status Error]', err);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [refreshAllAdminData]);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
   const bootstrapAdmin = async (username: string, password: string) => {
     const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/bootstrap', {
       method: 'POST',
@@ -257,7 +312,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
     setAuthToken(res.token);
     setCurrentUser(res.user);
-    await refreshStatus();
+    const status = await apiRequest<AuthStatusResponse>('/api/auth/status', { skipAuth: true });
+    setAuthStatus(status);
     await refreshAllAdminData();
   };
 
@@ -288,9 +344,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setClientPortal(null);
   };
 
+  const logoutAllAdminSessions = async () => {
+    return apiRequest<{ success: boolean; revoked: number }>('/api/auth/logout-all', {
+      method: 'POST',
+    });
+  };
+
   const createUser = async (payload: Record<string, unknown>) => {
     const res = await apiRequest('/api/users', { method: 'POST', body: payload });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
     return res;
   };
 
@@ -299,53 +361,75 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       method: 'POST',
       body: payload,
     });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
+    return res;
+  };
+
+  const bulkUserAction = async (payload: {
+    userIds: number[];
+    action: BulkUserActionType;
+    days?: number;
+    groupId?: number | null;
+  }) => {
+    const res = await apiRequest<{ success: boolean; affected: number }>('/api/users/bulk-action', {
+      method: 'POST',
+      body: payload,
+    });
+    await refreshUsersAndOverview();
     return res;
   };
 
   const updateUser = async (id: number, payload: Record<string, unknown>) => {
     await apiRequest(`/api/users/${id}`, { method: 'PUT', body: payload });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
   };
 
   const toggleUser = async (id: number) => {
     await apiRequest(`/api/users/${id}/toggle`, { method: 'POST' });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
   };
 
   const resetUserUsage = async (id: number) => {
     await apiRequest(`/api/users/${id}/reset-usage`, { method: 'POST' });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
   };
 
   const extendUser = async (id: number, days: number) => {
     await apiRequest(`/api/users/${id}/extend`, { method: 'POST', body: { days } });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
+  };
+
+  const rotateUserSubToken = async (id: number) => {
+    const res = await apiRequest<{ user: VpnUser }>(`/api/users/${id}/rotate-sub`, {
+      method: 'POST',
+    });
+    setUsers(prev => prev.map(u => (u.id === id ? res.user : u)));
+    return res.user;
   };
 
   const deleteUser = async (id: number) => {
     await apiRequest(`/api/users/${id}`, { method: 'DELETE' });
-    await refreshAllAdminData();
+    await refreshUsersAndOverview();
   };
 
   const createServer = async (payload: Record<string, unknown>) => {
     await apiRequest('/api/servers', { method: 'POST', body: payload });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
   };
 
   const updateServer = async (id: number, payload: Record<string, unknown>) => {
     await apiRequest(`/api/servers/${id}`, { method: 'PUT', body: payload });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
   };
 
   const deleteServer = async (id: number) => {
     await apiRequest(`/api/servers/${id}`, { method: 'DELETE' });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
   };
 
   const probeServer = async (id: number) => {
     await apiRequest(`/api/servers/${id}/probe`, { method: 'POST' });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
   };
 
   const manageProtocol = async (serverId: number, protocol: string, action: string, port?: number) => {
@@ -353,7 +437,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       `/api/servers/${serverId}/protocols`,
       { method: 'POST', body: { protocol, action, port } }
     );
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
     return res;
   };
 
@@ -361,18 +445,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const res = await apiRequest<{ synced: number; failed: number }>(`/api/servers/${serverId}/sync-users`, {
       method: 'POST',
     });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
     return res;
   };
 
   const createGroup = async (payload: { name: string; description: string; serverIds: number[] }) => {
     await apiRequest('/api/groups', { method: 'POST', body: payload });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
   };
 
   const updateGroup = async (id: number, payload: { name: string; description: string; serverIds: number[] }) => {
     await apiRequest(`/api/groups/${id}`, { method: 'PUT', body: payload });
-    await refreshAllAdminData();
+    await refreshServersAndOverview();
   };
 
   const deleteGroup = async (id: number) => {
@@ -387,38 +471,42 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const disconnectSession = async (sessionId: string) => {
     await apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}/kill`, { method: 'POST' });
-    await refreshAllAdminData();
+    await refreshSessions();
   };
 
   const clearLogs = async () => {
     await apiRequest('/api/system/logs', { method: 'DELETE' });
-    await refreshAllAdminData();
+    const lgs = await apiRequest<AppLog[]>('/api/system/logs');
+    setLogs(lgs);
   };
 
   const updateSettings = async (payload: Partial<AppSettings>) => {
     await apiRequest('/api/system/settings', { method: 'PUT', body: payload });
     setSettings(prev => ({ ...prev, ...payload }));
-    await refreshStatus();
   };
 
   const createAnnouncement = async (payload: { title: string; message: string; type: string; groupId: string }) => {
     await apiRequest('/api/system/announcements', { method: 'POST', body: payload });
-    await refreshAllAdminData();
+    const anns = await apiRequest<Announcement[]>('/api/system/announcements');
+    setAnnouncements(anns);
   };
 
   const deleteAnnouncement = async (id: number) => {
     await apiRequest(`/api/system/announcements/${id}`, { method: 'DELETE' });
-    await refreshAllAdminData();
+    const anns = await apiRequest<Announcement[]>('/api/system/announcements');
+    setAnnouncements(anns);
   };
 
   const blockIp = async (serverId: number, ip: string, reason?: string) => {
     await apiRequest('/api/system/security/bans', { method: 'POST', body: { serverId, ip, reason } });
-    await refreshAllAdminData();
+    const bans = await apiRequest<BannedIp[]>('/api/system/security/bans');
+    setBannedIps(bans);
   };
 
   const unbanIp = async (banId: number) => {
     await apiRequest(`/api/system/security/bans/${banId}`, { method: 'DELETE' });
-    await refreshAllAdminData();
+    const bans = await apiRequest<BannedIp[]>('/api/system/security/bans');
+    setBannedIps(bans);
   };
 
   const applySecurityPolicy = async (antiBruteforce: boolean, disableRootPassword: boolean) => {
@@ -468,12 +556,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         bootstrapAdmin,
         login,
         logout,
+        logoutAllAdminSessions,
         createUser,
         bulkCreateUsers,
+        bulkUserAction,
         updateUser,
         toggleUser,
         resetUserUsage,
         extendUser,
+        rotateUserSubToken,
         deleteUser,
         createServer,
         updateServer,

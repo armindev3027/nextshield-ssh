@@ -1,5 +1,6 @@
 import { addSystemLog, getDb } from '../db';
 import { decryptSecret } from '../crypto';
+import { BatchSyncUserSpec } from '../domain/rules';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
 
 export type SyncAction = 'sync_user' | 'delete_user' | 'lock_user' | 'unlock_user';
@@ -17,7 +18,7 @@ export interface SyncUserPayload {
 const MAX_NODE_CONCURRENCY = 6;
 
 function computeNextRetryIso(attempts: number): string {
-  // Exponential backoff: 1m, 2m, 5m, 10m, capped at 15m
+  // Exponential backoff: 1m, 2m, 4m, 8m, capped at 15m
   const minutes = Math.min(15, Math.pow(2, Math.max(0, attempts - 1)));
   return new Date(Date.now() + minutes * 60 * 1000).toISOString();
 }
@@ -116,6 +117,47 @@ export async function executeUserSyncAcrossServers(
 }
 
 /**
+ * High-speed batched sync of N users across M servers (50 users per SSH call per node, max 6 nodes in parallel).
+ */
+export async function executeBatchUserSyncAcrossServers(
+  servers: ServerRecord[],
+  users: Array<{ userId: number | null; spec: BatchSyncUserSpec }>
+): Promise<{ okNodes: number; queuedJobs: number }> {
+  if (servers.length === 0 || users.length === 0) {
+    return { okNodes: 0, queuedJobs: 0 };
+  }
+
+  let okNodes = 0;
+  let queuedJobs = 0;
+  const specs = users.map(u => u.spec);
+
+  await runWithConcurrency(servers, MAX_NODE_CONCURRENCY, async srv => {
+    try {
+      const res = await nodeExecutor.syncUsersBatch(srv, specs);
+      if (res.ok) {
+        okNodes += 1;
+        for (const u of users) {
+          clearNodeSyncEntry(srv.id, u.spec.username);
+        }
+      } else {
+        for (const u of users) {
+          queuedJobs += 1;
+          enqueueNodeSync(srv.id, 'sync_user', u.userId, u.spec.username, res.stderr || 'Batch sync failed');
+        }
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Node unreachable';
+      for (const u of users) {
+        queuedJobs += 1;
+        enqueueNodeSync(srv.id, 'sync_user', u.userId, u.spec.username, msg);
+      }
+    }
+  });
+
+  return { okNodes, queuedJobs };
+}
+
+/**
  * Enqueue all existing users belonging to groups that contain a newly enrolled server.
  */
 export function enqueuePoolUsersForNewServer(serverId: number): number {
@@ -147,21 +189,23 @@ export function enqueuePoolUsersForNewServer(serverId: number): number {
 
 /**
  * Replay due jobs in node_sync_queue with bounded concurrency grouped by node.
+ * Batches all 'sync_user' jobs on a node into single atomic SSH round-trips for speed.
  */
-export async function processPendingSyncQueue(forceAll = false): Promise<{ processed: number; succeeded: number; remaining: number }> {
+export async function processPendingSyncQueue(
+  forceAll = false
+): Promise<{ processed: number; succeeded: number; remaining: number }> {
   const db = getDb();
   const nowIso = new Date().toISOString();
   const rows = (
     forceAll
-      ? db.prepare('SELECT * FROM node_sync_queue ORDER BY id ASC LIMIT 200').all()
-      : db.prepare('SELECT * FROM node_sync_queue WHERE next_retry_at <= ? ORDER BY id ASC LIMIT 200').all(nowIso)
+      ? db.prepare('SELECT * FROM node_sync_queue ORDER BY id ASC LIMIT 300').all()
+      : db.prepare('SELECT * FROM node_sync_queue WHERE next_retry_at <= ? ORDER BY id ASC LIMIT 300').all(nowIso)
   ) as any[];
 
   if (rows.length === 0) {
     return { processed: 0, succeeded: 0, remaining: 0 };
   }
 
-  // Group jobs by server_id so each node runs sequentially while multiple nodes run in parallel
   const byServer = new Map<number, any[]>();
   for (const r of rows) {
     const list = byServer.get(r.server_id) || [];
@@ -179,7 +223,81 @@ export async function processPendingSyncQueue(forceAll = false): Promise<{ proce
       return;
     }
 
-    for (const job of jobs) {
+    const syncJobs = jobs.filter(j => j.action === 'sync_user');
+    const otherJobs = jobs.filter(j => j.action !== 'sync_user');
+
+    // 1. Batch-replay all sync_user jobs on this node in minimal SSH round-trips
+    if (syncJobs.length > 0) {
+      const validSpecs: BatchSyncUserSpec[] = [];
+      const validJobIds: number[] = [];
+
+      for (const job of syncJobs) {
+        const user = db.prepare('SELECT * FROM users WHERE username = ?').get(job.username) as any;
+        if (!user) {
+          db.prepare('DELETE FROM node_sync_queue WHERE id = ?').run(job.id);
+          succeeded += 1;
+          continue;
+        }
+        const pass = decryptSecret(user.encrypted_tunnel_password);
+        if (!pass) {
+          db.prepare('DELETE FROM node_sync_queue WHERE id = ?').run(job.id);
+          continue;
+        }
+        validSpecs.push({
+          username: user.username,
+          password: pass,
+          expiresAt: user.expires_at,
+          maxConnections: user.max_connections,
+          quotaBytes: user.quota_bytes,
+          locked: user.status !== 'active',
+        });
+        validJobIds.push(job.id);
+      }
+
+      if (validSpecs.length > 0) {
+        try {
+          const batchRes = await nodeExecutor.syncUsersBatch(server, validSpecs);
+          if (batchRes.ok) {
+            const delStmt = db.prepare('DELETE FROM node_sync_queue WHERE id = ?');
+            for (const id of validJobIds) {
+              delStmt.run(id);
+            }
+            succeeded += validJobIds.length;
+          } else {
+            const updStmt = db.prepare(
+              'UPDATE node_sync_queue SET attempts = attempts + 1, last_error = ?, next_retry_at = ? WHERE id = ?'
+            );
+            for (const job of syncJobs) {
+              if (!validJobIds.includes(job.id)) continue;
+              const nextAttempts = Number(job.attempts || 0) + 1;
+              updStmt.run(
+                (batchRes.stderr || 'Batch retry failed').slice(0, 240),
+                computeNextRetryIso(nextAttempts),
+                job.id
+              );
+            }
+            return; // Node currently unreachable; skip remaining jobs this tick
+          }
+        } catch (err: any) {
+          const updStmt = db.prepare(
+            'UPDATE node_sync_queue SET attempts = attempts + 1, last_error = ?, next_retry_at = ? WHERE id = ?'
+          );
+          for (const job of syncJobs) {
+            if (!validJobIds.includes(job.id)) continue;
+            const nextAttempts = Number(job.attempts || 0) + 1;
+            updStmt.run(
+              String(err?.message || 'Unreachable').slice(0, 240),
+              computeNextRetryIso(nextAttempts),
+              job.id
+            );
+          }
+          return;
+        }
+      }
+    }
+
+    // 2. Process delete_user / lock_user / unlock_user jobs
+    for (const job of otherJobs) {
       try {
         let ok = false;
         let errText = '';
@@ -191,32 +309,13 @@ export async function processPendingSyncQueue(forceAll = false): Promise<{ proce
         } else {
           const user = db.prepare('SELECT * FROM users WHERE username = ?').get(job.username) as any;
           if (!user) {
-            // User was deleted before retry ran -> remove stale queue job
             db.prepare('DELETE FROM node_sync_queue WHERE id = ?').run(job.id);
             succeeded += 1;
             continue;
           }
-          if (job.action === 'lock_user' || job.action === 'unlock_user') {
-            const r = await nodeExecutor.setUserLock(server, user.username, job.action === 'lock_user');
-            ok = r.ok;
-            errText = r.stderr;
-          } else {
-            const pass = decryptSecret(user.encrypted_tunnel_password);
-            if (!pass) {
-              db.prepare('DELETE FROM node_sync_queue WHERE id = ?').run(job.id);
-              continue;
-            }
-            const r = await nodeExecutor.syncUser(server, {
-              username: user.username,
-              password: pass,
-              expiresAt: user.expires_at,
-              maxConnections: user.max_connections,
-              quotaBytes: user.quota_bytes,
-              locked: user.status !== 'active',
-            });
-            ok = r.ok;
-            errText = r.stderr;
-          }
+          const r = await nodeExecutor.setUserLock(server, user.username, job.action === 'lock_user');
+          ok = r.ok;
+          errText = r.stderr;
         }
 
         if (ok) {
@@ -230,7 +329,6 @@ export async function processPendingSyncQueue(forceAll = false): Promise<{ proce
             computeNextRetryIso(nextAttempts),
             job.id
           );
-          // Stop hammering this node during this tick if it's currently unreachable
           break;
         }
       } catch (err: any) {

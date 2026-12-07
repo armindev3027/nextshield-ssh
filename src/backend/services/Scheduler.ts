@@ -1,4 +1,5 @@
 import { addSystemLog, getDb } from '../db';
+import { ClusterSessionItem, evaluateClusterSessionLimits } from '../domain/rules';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
 import { executeUserSyncAcrossServers, processPendingSyncQueue } from './SyncQueue';
 
@@ -31,13 +32,17 @@ async function runHousekeepingTick(): Promise<void> {
     const serverMap = new Map<number, ServerRecord>();
     for (const s of servers) serverMap.set(s.id, s);
 
-    // 2. Collect real iptables traffic bytes & active sessions across nodes with bounded concurrency
+    // 2. Collect real iptables traffic bytes & active sessions across all nodes first
     const incUsageStmt = db.prepare('UPDATE users SET used_bytes = used_bytes + ? WHERE username = ?');
     const allUsers = db
       .prepare('SELECT id, username, expiry_mode, expiry_days, first_connected_at, max_connections FROM users')
       .all() as any[];
     const userByName = new Map<string, any>();
-    for (const u of allUsers) userByName.set(u.username, u);
+    const maxConnByUser = new Map<string, number>();
+    for (const u of allUsers) {
+      userByName.set(u.username, u);
+      maxConnByUser.set(u.username, Number(u.max_connections || 2));
+    }
 
     const activePollServers = servers.filter(srv => {
       if (srv.mode === 'remote' && srv.cooldown_until && new Date(srv.cooldown_until).getTime() > nowMs) {
@@ -45,6 +50,9 @@ async function runHousekeepingTick(): Promise<void> {
       }
       return true;
     });
+
+    const polledSessionServers = new Set<number>();
+    const clusterSessions: ClusterSessionItem[] = [];
 
     await runWithConcurrency(activePollServers, MAX_FLEET_CONCURRENCY, async srv => {
       if (srv.mode === 'local' && !nodeExecutor.isHostExecutionEnabled()) return;
@@ -58,35 +66,58 @@ async function runHousekeepingTick(): Promise<void> {
 
       const { sessions, sandbox: sessSandbox } = await nodeExecutor.readLiveSessions(srv);
       if (!sessSandbox) {
-        db.prepare('DELETE FROM sessions WHERE server_id = ?').run(srv.id);
-        const insSess = db.prepare(`
-          INSERT OR REPLACE INTO sessions (id, user_id, username, server_id, client_ip, pid, protocol, started_at, bytes_used)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-        `);
-        const counts = new Map<string, number>();
-
+        polledSessionServers.add(srv.id);
         for (const s of sessions) {
-          const matched = userByName.get(s.username);
-          const count = (counts.get(s.username) || 0) + 1;
-          counts.set(s.username, count);
-
-          if (matched && count > matched.max_connections) {
-            await nodeExecutor.killPid(srv, s.pid);
-            addSystemLog('warn', 'scheduler', `Auto-kicked excess session PID ${s.pid} for '${s.username}' on ${srv.name}.`);
-            continue;
-          }
-
-          if (matched && matched.expiry_mode === 'first_connect' && !matched.first_connected_at) {
-            const expIso = new Date(Date.now() + matched.expiry_days * 24 * 60 * 60 * 1000).toISOString();
-            db.prepare('UPDATE users SET first_connected_at = ?, expires_at = ? WHERE id = ?').run(nowIso, expIso, matched.id);
-            matched.first_connected_at = nowIso;
-            addSystemLog('info', 'scheduler', `Activated first-connect timer for '${s.username}' (expires ${expIso.slice(0, 10)}).`);
-          }
-
-          insSess.run(`${srv.id}-${s.pid}`, matched?.id ?? null, s.username, srv.id, s.clientIp, s.pid, s.protocol, s.startedAt);
+          clusterSessions.push({
+            serverId: srv.id,
+            serverName: srv.name,
+            username: s.username,
+            pid: s.pid,
+            clientIp: s.clientIp,
+            protocol: s.protocol,
+            startedAt: s.startedAt,
+          });
         }
       }
     });
+
+    // Enforce maxConnections globally across the entire cluster (prevents multi-node limit bypass)
+    if (polledSessionServers.size > 0) {
+      const { kept, excess } = evaluateClusterSessionLimits(clusterSessions, maxConnByUser);
+
+      await runWithConcurrency(excess, MAX_FLEET_CONCURRENCY, async ex => {
+        const srv = serverMap.get(ex.serverId);
+        if (!srv) return;
+        await nodeExecutor.killPid(srv, ex.pid);
+        addSystemLog(
+          'warn',
+          'scheduler',
+          `Auto-kicked cluster-excess session PID ${ex.pid} for '${ex.username}' on ${ex.serverName}.`
+        );
+      });
+
+      const delSess = db.prepare('DELETE FROM sessions WHERE server_id = ?');
+      for (const srvId of polledSessionServers) {
+        delSess.run(srvId);
+      }
+
+      const insSess = db.prepare(`
+        INSERT OR REPLACE INTO sessions (id, user_id, username, server_id, client_ip, pid, protocol, started_at, bytes_used)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+      `);
+
+      for (const s of kept) {
+        const matched = userByName.get(s.username);
+        if (matched && matched.expiry_mode === 'first_connect' && !matched.first_connected_at) {
+          const expIso = new Date(Date.now() + matched.expiry_days * 24 * 60 * 60 * 1000).toISOString();
+          db.prepare('UPDATE users SET first_connected_at = ?, expires_at = ? WHERE id = ?').run(nowIso, expIso, matched.id);
+          matched.first_connected_at = nowIso;
+          addSystemLog('info', 'scheduler', `Activated first-connect timer for '${s.username}' (expires ${expIso.slice(0, 10)}).`);
+        }
+
+        insSess.run(`${s.serverId}-${s.pid}`, matched?.id ?? null, s.username, s.serverId, s.clientIp, s.pid, s.protocol, s.startedAt);
+      }
+    }
 
     // 3. Auto-enforce expired & over-quota users (with persistent SyncQueue fallback)
     const expiredUsers = db

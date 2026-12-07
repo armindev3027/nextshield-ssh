@@ -89,12 +89,23 @@ export interface ControlPlaneKeyInfo {
   fingerprint: string;
 }
 
+export interface KeyRotationResult extends ControlPlaneKeyInfo {
+  updatedNodes: string[];
+  failedNodes: string[];
+}
+
 export interface EnrollmentTokenResponse {
   token: string;
   expiresAt: string;
   scriptUrl: string;
   command: string;
   controlKeyFingerprint: string;
+}
+
+export interface EnrollmentStatusResponse {
+  status: 'pending' | 'enrolled' | 'expired';
+  expiresAt?: string;
+  server?: Server | null;
 }
 
 export interface ConnectionTestResult {
@@ -116,6 +127,14 @@ export interface NodeGroup {
 }
 
 export type UserStatus = 'active' | 'disabled' | 'expired' | 'quota_exceeded';
+
+export type BulkUserActionType =
+  | 'extend'
+  | 'lock'
+  | 'unlock'
+  | 'reset_usage'
+  | 'change_group'
+  | 'delete';
 
 export interface VpnUser {
   id: number;
@@ -183,6 +202,8 @@ export interface BannedIp {
 
 export interface SystemOverview {
   hostExecutionEnabled: boolean;
+  vaultSecretConfigured?: boolean;
+  pendingSyncCount?: number;
   totalServers: number;
   onlineServers: number;
   totalUsers: number;
@@ -200,4 +221,48 @@ export interface ClientPortalPayload {
   user: VpnUser;
   servers: Server[];
   announcements: Announcement[];
+}
+
+export interface PublicSubscriptionNode {
+  id: number;
+  name: string;
+  location: string;
+  host: string;
+  status: 'online' | 'offline';
+  latencyMs: number;
+  sshPort: number;
+  dropbearPort: number | null;
+  wsPort: number | null;
+  stunnelPort: number | null;
+  udpgwPort: number | null;
+  sshUri: string | null;
+}
+
+export interface PublicSubscriptionPayload {
+  branding: {
+    panelName: string;
+    panelSubtitle: string;
+    panelNameFa: string;
+    panelSubtitleFa: string;
+  };
+  username: string;
+  name: string;
+  status: UserStatus;
+  tunnelPassword: string | null;
+  quotaBytes: number;
+  usedBytes: number;
+  expiryMode: 'fixed' | 'first_connect';
+  expiryDays: number;
+  expiresAt: string | null;
+  firstConnectedAt: string | null;
+  maxConnections: number;
+  activeSessions: number;
+  announcements: Array<{
+    id: number;
+    title: string;
+    message: string;
+    type: 'info' | 'warning' | 'danger';
+    createdAt: string;
+  }>;
+  nodes: PublicSubscriptionNode[];
 }

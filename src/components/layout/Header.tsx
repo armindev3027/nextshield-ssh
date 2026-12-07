@@ -2,11 +2,12 @@ import React from 'react';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useTheme } from '../../contexts/ThemeContext';
 import { useApp } from '../../contexts/AppContext';
-import { Globe, Moon, Sun, Menu, LogOut, RefreshCw } from 'lucide-react';
+import { Globe, Moon, Sun, Menu, LogOut, RefreshCw, Search } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 interface HeaderProps {
   onMenuClick?: () => void;
+  onOpenCommandPalette?: () => void;
   showLogout?: boolean;
   isClient?: boolean;
 }
@@ -23,7 +24,7 @@ const ROUTE_BREADCRUMBS: Record<string, string> = {
   '/client': 'client.portalTitle',
 };
 
-export function Header({ onMenuClick, showLogout, isClient }: HeaderProps) {
+export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient }: HeaderProps) {
   const { lang, setLang, t } = useLanguage();
   const { theme, toggleTheme } = useTheme();
   const { logout, settings, refreshAllAdminData, refreshClientPortal, dataLoading } = useApp();
@@ -72,12 +73,31 @@ export function Header({ onMenuClick, showLogout, isClient }: HeaderProps) {
       </div>
 
       <div className="flex items-center gap-2 shrink-0">
+        {onOpenCommandPalette && !isClient && (
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            aria-label={t('cmd.trigger')}
+            className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors inline-flex items-center gap-2 text-xs whitespace-nowrap shrink-0"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">{t('cmd.trigger')}</span>
+            <kbd
+              dir="ltr"
+              className="hidden sm:inline-block px-1.5 py-0.5 text-[10px] font-mono rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-500"
+            >
+              Ctrl K
+            </kbd>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={handleRefresh}
           disabled={dataLoading}
           className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
           title={t('common.refresh')}
+          aria-label={t('common.refresh')}
         >
           <RefreshCw className={`w-3.5 h-3.5 ${dataLoading ? 'animate-spin' : ''}`} />
           <span className="hidden md:inline">{t('common.refresh')}</span>

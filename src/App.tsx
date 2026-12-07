@@ -17,9 +17,18 @@ import { AdminSessions } from './pages/admin/Sessions';
 import { AdminLogs } from './pages/admin/Logs';
 import { AdminSettings } from './pages/admin/Settings';
 import { ClientDashboard } from './pages/client/Dashboard';
+import { PublicSub } from './pages/PublicSub';
 
 function ProtectedRoute({ children, role }: { children: React.ReactNode; role: 'admin' | 'client' }) {
-  const { currentUser } = useApp();
+  const { currentUser, authLoading } = useApp();
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950">
+        <div className="w-6 h-6 rounded-full border-2 border-emerald-600 border-t-transparent animate-spin" />
+      </div>
+    );
+  }
 
   if (!currentUser) return <Navigate to="/" replace />;
   if (currentUser.role !== role) {
@@ -38,6 +47,7 @@ export default function App() {
             <BrowserRouter>
               <Routes>
                 <Route path="/" element={<Login />} />
+                <Route path="/sub/:token" element={<PublicSub />} />
 
                 <Route
                   path="/admin"

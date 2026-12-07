@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { addSystemLog, getAllSettings, getDb } from '../db';
+import { isVaultSecretConfigured } from '../crypto';
 import { isValidIpAddress, sanitizeText } from '../validators';
 import { requireAdmin } from '../middleware/auth';
 import { nodeExecutor, ServerRecord } from '../services/NodeExecutor';
@@ -14,6 +15,7 @@ router.get('/overview', requireAdmin, (_req, res) => {
     const users = db.prepare('SELECT id, username, name, quota_bytes, used_bytes, expires_at, expiry_mode, status FROM users').all() as any[];
     const sessionsCount = (db.prepare('SELECT COUNT(*) as cnt FROM sessions').get() as { cnt: number }).cnt;
     const errorLogsCount = (db.prepare("SELECT COUNT(*) as cnt FROM logs WHERE level = 'error'").get() as { cnt: number }).cnt;
+    const pendingSyncCount = (db.prepare('SELECT COUNT(*) as cnt FROM node_sync_queue').get() as { cnt: number }).cnt;
 
     const now = Date.now();
     const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
@@ -56,6 +58,8 @@ router.get('/overview', requireAdmin, (_req, res) => {
 
     res.json({
       hostExecutionEnabled: nodeExecutor.isHostExecutionEnabled(),
+      vaultSecretConfigured: isVaultSecretConfigured(),
+      pendingSyncCount,
       totalServers: servers.length,
       onlineServers: servers.filter(s => s.status === 'online').length,
       totalUsers: users.length,
@@ -313,8 +317,9 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
       INSERT INTO servers (
         id, name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
         enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
-        ssh_username, auth_type, encrypted_secret, custom_config, status, services_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
+        custom_config, status, services_status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const s of backup.servers) {
       insSrv.run(
@@ -335,6 +340,9 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
         sanitizeText(s.ssh_username || 'root', 32),
         s.auth_type || 'local',
         String(s.encrypted_secret || ''),
+        sanitizeText(s.host_fingerprint || '', 120),
+        sanitizeText(s.os_info || '', 100),
+        Number(s.latency_ms || 0),
         sanitizeText(s.custom_config || '', 2000),
         s.status || 'online',
         typeof s.services_status === 'string' ? s.services_status : '{}',

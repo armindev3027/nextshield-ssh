@@ -1,8 +1,14 @@
-import { Router, Request, Response, NextFunction } from 'express';
+import { Router } from 'express';
 import fs from 'fs';
 import path from 'path';
-import { addSystemLog, getDb, getOrCreateControlPlaneKey, rotateControlPlaneKey } from '../db';
-import { decryptSecret, encryptSecret, generateSecureToken, sha256Hex } from '../crypto';
+import { addSystemLog, getDb, getOrCreateControlPlaneKey, saveControlPlaneKey } from '../db';
+import {
+  decryptSecret,
+  encryptSecret,
+  generateEd25519SshKeyPair,
+  generateSecureToken,
+  sha256Hex,
+} from '../crypto';
 import {
   isValidHost,
   isValidPort,
@@ -10,8 +16,9 @@ import {
   isValidProtocolAction,
   sanitizeText,
 } from '../validators';
-import { requireAdmin } from '../middleware/auth';
-import { nodeExecutor, ServerRecord } from '../services/NodeExecutor';
+import { createRateLimiter, requireAdmin } from '../middleware/auth';
+import { BatchSyncUserSpec } from '../domain/rules';
+import { nodeExecutor, runWithConcurrency, ServerRecord } from '../services/NodeExecutor';
 import {
   enqueuePoolUsersForNewServer,
   processPendingSyncQueue,
@@ -19,28 +26,11 @@ import {
 
 const router = Router();
 
-const enrollHitWindow = new Map<string, { count: number; resetAt: number }>();
-function enrollLimiter(req: Request, res: Response, next: NextFunction): void {
-  const ip = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
-  const now = Date.now();
-  const entry = enrollHitWindow.get(ip);
-  if (!entry || entry.resetAt <= now) {
-    enrollHitWindow.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
-    if (enrollHitWindow.size > 1000) {
-      for (const [k, v] of enrollHitWindow.entries()) {
-        if (v.resetAt <= now) enrollHitWindow.delete(k);
-      }
-    }
-    next();
-    return;
-  }
-  entry.count += 1;
-  if (entry.count > 40) {
-    res.status(429).json({ error: 'Too many enrollment requests. Try again shortly.' });
-    return;
-  }
-  next();
-}
+const enrollLimiter = createRateLimiter({
+  maxRequests: 40,
+  windowMs: 15 * 60 * 1000,
+  message: 'Too many enrollment requests. Try again shortly.',
+});
 
 function isValidEnrollToken(token: unknown): token is string {
   return typeof token === 'string' && /^[a-f0-9]{48,128}$/.test(token);
@@ -136,14 +126,51 @@ router.get('/control-key', requireAdmin, (_req, res) => {
   }
 });
 
-router.post('/control-key/rotate', requireAdmin, (_req, res) => {
+router.post('/control-key/rotate', requireAdmin, async (_req, res) => {
   try {
-    const key = rotateControlPlaneKey();
+    const db = getDb();
+    const oldKey = getOrCreateControlPlaneKey();
+    const generated = generateEd25519SshKeyPair('nexus-control-plane');
+    const managedNodes = db
+      .prepare("SELECT * FROM servers WHERE mode = 'remote' AND auth_type = 'managed_key'")
+      .all() as unknown as ServerRecord[];
+
+    const updatedNodes: string[] = [];
+    const failedNodes: string[] = [];
+
+    // Phase 1: Install new public key onto all reachable managed_key remote nodes while old key is still active
+    await runWithConcurrency(managedNodes, 6, async srv => {
+      const r = await nodeExecutor.installControlKey(srv, generated.publicKeyOpenSsh);
+      if (r.ok) {
+        updatedNodes.push(srv.name);
+      } else {
+        failedNodes.push(srv.name);
+      }
+    });
+
+    // Save the new keypair & drop existing SSH pool so subsequent connections authenticate with the new key
+    const saved = saveControlPlaneKey(generated);
     nodeExecutor.disposeAll();
-    addSystemLog('warn', 'security', `Control-plane Ed25519 SSH key rotated (${key.fingerprint}).`);
+
+    // Phase 2: Remove the old public key from nodes that accepted the new key
+    if (updatedNodes.length > 0 && oldKey.publicKey && oldKey.publicKey !== saved.publicKey) {
+      const targetNodes = managedNodes.filter(n => updatedNodes.includes(n.name));
+      await runWithConcurrency(targetNodes, 6, async srv => {
+        await nodeExecutor.removeControlKey(srv, oldKey.publicKey);
+      });
+    }
+
+    addSystemLog(
+      failedNodes.length > 0 ? 'warn' : 'info',
+      'security',
+      `Control-plane Ed25519 SSH key rotated (${saved.fingerprint}). Propagated to ${updatedNodes.length}/${managedNodes.length} managed node(s).`
+    );
+
     res.json({
-      publicKey: key.publicKey,
-      fingerprint: key.fingerprint,
+      publicKey: saved.publicKey,
+      fingerprint: saved.fingerprint,
+      updatedNodes,
+      failedNodes,
     });
   } catch (err) {
     console.error('[POST /api/servers/control-key/rotate]', err);
@@ -320,6 +347,205 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     scriptUrl,
     command,
     controlKeyFingerprint: key.fingerprint,
+  });
+});
+
+// Live status polling endpoint for the 1-Command Auto-Join onboarding modal
+router.get('/enroll/status/:token', requireAdmin, (req, res) => {
+  const token = String(req.params.token || '').trim();
+  if (!isValidEnrollToken(token)) {
+    res.status(400).json({ error: 'Invalid enrollment token.' });
+    return;
+  }
+
+  const db = getDb();
+  const row = db
+    .prepare('SELECT * FROM node_enrollments WHERE token_hash = ?')
+    .get(sha256Hex(token)) as any;
+
+  if (!row) {
+    res.status(404).json({ status: 'expired' });
+    return;
+  }
+
+  if (row.used_at && row.enrolled_server_id) {
+    const srv = db.prepare('SELECT * FROM servers WHERE id = ?').get(row.enrolled_server_id) as any;
+    const pendingMap = getPendingSyncMap();
+    res.json({
+      status: 'enrolled',
+      server: srv ? serializeServer(srv, pendingMap.get(srv.id) || 0) : null,
+    });
+    return;
+  }
+
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    res.json({ status: 'expired' });
+    return;
+  }
+
+  res.json({
+    status: 'pending',
+    expiresAt: row.expires_at,
+  });
+});
+
+// Direct SSH Auto-Deploy: connect from panel once via root password or key, install managed Ed25519 key & full stack
+router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
+  const {
+    name,
+    ip,
+    location = 'Global',
+    groupId = null,
+    sshPort = 22,
+    targetSshPort,
+    sshUsername = 'root',
+    authType = 'password',
+    secret = '',
+    dropbearPort = 443,
+    wsPort = 80,
+    stunnelPort = 444,
+    udpgwPort = 7300,
+  } = req.body || {};
+
+  const cleanName = sanitizeText(name, 80);
+  const cleanIp = String(ip || '').trim();
+  if (!cleanName || !isValidHost(cleanIp)) {
+    res.status(400).json({ error: 'Valid node name and IP/hostname are required.' });
+    return;
+  }
+
+  const finalSshPort = targetSshPort ? Number(targetSshPort) : Number(sshPort);
+  const ports = [sshPort, finalSshPort, dropbearPort, wsPort, stunnelPort, udpgwPort];
+  if (!ports.every(isValidPort)) {
+    res.status(400).json({ error: 'All port numbers must be integers between 1 and 65535.' });
+    return;
+  }
+
+  const cleanSecret = String(secret || '').trim();
+  if (!cleanSecret) {
+    res.status(400).json({ error: 'Temporary root password or SSH private key is required.' });
+    return;
+  }
+
+  const safeBootstrapAuth = authType === 'key' ? 'key' : 'password';
+  const controlKey = getOrCreateControlPlaneKey();
+  const setupScriptB64 = loadSetupNodeScriptBase64();
+
+  const bootRes = await nodeExecutor.bootstrapRemoteNode({
+    ip: cleanIp,
+    sshPort: Number(sshPort),
+    sshUsername: sanitizeText(sshUsername || 'root', 32),
+    authType: safeBootstrapAuth,
+    secret: cleanSecret,
+    controlPublicKey: controlKey.publicKey,
+    setupScriptB64,
+    ports: {
+      sshPort: finalSshPort,
+      dropbearPort: Number(dropbearPort),
+      wsPort: Number(wsPort),
+      stunnelPort: Number(stunnelPort),
+      udpgwPort: Number(udpgwPort),
+    },
+  });
+
+  if (!bootRes.ok) {
+    res.status(422).json({
+      error: bootRes.error || 'Direct SSH deployment failed. Verify credentials and root access.',
+      hostFingerprint: bootRes.hostFingerprint,
+      latencyMs: bootRes.latencyMs,
+    });
+    return;
+  }
+
+  const db = getDb();
+  const nowIso = new Date().toISOString();
+  const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
+  let serverId: number;
+
+  if (existing) {
+    serverId = existing.id;
+    db.prepare(`
+      UPDATE servers
+      SET name = ?, location = ?, mode = 'remote',
+          ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
+          enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
+          ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
+          host_fingerprint = ?, os_info = ?, status = 'online', latency_ms = ?,
+          consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
+      WHERE id = ?
+    `).run(
+      cleanName,
+      sanitizeText(location, 40) || 'Global',
+      finalSshPort,
+      Number(dropbearPort),
+      Number(wsPort),
+      Number(stunnelPort),
+      Number(udpgwPort),
+      bootRes.hostFingerprint,
+      sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
+      bootRes.latencyMs,
+      nowIso,
+      serverId
+    );
+    nodeExecutor.dispose(serverId);
+  } else {
+    const ins = db
+      .prepare(`
+        INSERT INTO servers (
+          name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
+          enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
+          ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
+          custom_config, status, last_checked_at, created_at
+        ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, ?, '', 'online', ?, ?)
+      `)
+      .run(
+        cleanName,
+        cleanIp,
+        sanitizeText(location, 40) || 'Global',
+        finalSshPort,
+        Number(dropbearPort),
+        Number(wsPort),
+        Number(stunnelPort),
+        Number(udpgwPort),
+        bootRes.hostFingerprint,
+        sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
+        bootRes.latencyMs,
+        nowIso,
+        nowIso
+      );
+    serverId = Number(ins.lastInsertRowid);
+  }
+
+  const parsedGroupId = groupId ? Number(groupId) : null;
+  if (parsedGroupId) {
+    const grp = db
+      .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
+      .get(parsedGroupId) as { id: number; server_ids: string } | undefined;
+    if (grp) {
+      const ids: number[] = JSON.parse(grp.server_ids || '[]');
+      if (!ids.includes(serverId)) {
+        ids.push(serverId);
+        db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
+      }
+    }
+  }
+
+  const queuedUsers = enqueuePoolUsersForNewServer(serverId);
+  if (queuedUsers > 0) {
+    void processPendingSyncQueue(true);
+  }
+
+  addSystemLog(
+    'info',
+    'nodes',
+    `Direct SSH deployed node '${cleanName}' (${cleanIp}, pinned: ${bootRes.hostFingerprint || 'TOFU'}, queued ${queuedUsers} user(s)).`
+  );
+
+  const pendingMap = getPendingSyncMap();
+  const updated = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId);
+  res.status(201).json({
+    server: serializeServer(updated, pendingMap.get(serverId) || 0),
+    queuedUsers,
   });
 });
 
@@ -523,6 +749,9 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
       }
     }
   }
+
+  // Persist enrolled server ID on the token record so the live onboarding UI detects completion immediately
+  db.prepare('UPDATE node_enrollments SET enrolled_server_id = ? WHERE token_hash = ?').run(serverId, tokenHash);
 
   // Enqueue existing pool users and start syncing them in background immediately
   const queuedUsers = enqueuePoolUsersForNewServer(serverId);
@@ -980,30 +1209,34 @@ router.post('/:id/sync-users', requireAdmin, async (req, res) => {
   const allUsers = db.prepare('SELECT * FROM users').all() as any[];
   const targetUsers = allUsers.filter(u => matchedGroupIds.includes(u.group_id));
 
-  let synced = 0;
-  let failed = 0;
+  const specs: BatchSyncUserSpec[] = [];
   for (const u of targetUsers) {
     const pass = decryptSecret(u.encrypted_tunnel_password);
     if (!pass) continue;
-    const locked = u.status !== 'active';
-    const r = await nodeExecutor.syncUser(server, {
+    specs.push({
       username: u.username,
       password: pass,
       expiresAt: u.expires_at,
       maxConnections: u.max_connections,
       quotaBytes: u.quota_bytes,
-      locked,
+      locked: u.status !== 'active',
     });
-    if (r.ok) {
-      db.prepare('DELETE FROM node_sync_queue WHERE server_id = ? AND username = ?').run(serverId, u.username);
-      synced += 1;
-    } else {
-      failed += 1;
+  }
+
+  const batchRes = await nodeExecutor.syncUsersBatch(server, specs);
+  if (batchRes.ok) {
+    const delStmt = db.prepare('DELETE FROM node_sync_queue WHERE server_id = ? AND username = ?');
+    for (const spec of specs) {
+      delStmt.run(serverId, spec.username);
     }
   }
 
-  addSystemLog('info', 'nodes', `Synced ${synced} user(s) onto '${server.name}' (${failed} failed).`);
-  res.json({ synced, failed });
+  addSystemLog(
+    batchRes.failedCount > 0 ? 'warn' : 'info',
+    'nodes',
+    `Batch-synced ${batchRes.syncedCount} user(s) onto '${server.name}' (${batchRes.failedCount} failed).`
+  );
+  res.json({ synced: batchRes.syncedCount, failed: batchRes.failedCount });
 });
 
 export default router;
