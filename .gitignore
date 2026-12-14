@@ -4,13 +4,14 @@ build/
 dist/
 coverage/
 
-# Runtime Database & Encrypted Vault Data (NEVER commit)
+# Runtime Database, Backups & Encrypted Vault Data (NEVER commit)
 data/
+backups/
 *.sqlite
-*.sqlite3
+*.sqlite*
 *.db
-*.db-shm
-*.db-wal
+*.db-*
+.vault_secret
 
 # Environment & Secrets
 .env

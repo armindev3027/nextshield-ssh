@@ -1,6 +1,27 @@
-node_modules
-dist
-data
-.git
+# Dependencies & Build Artifacts
+node_modules/
+dist/
+build/
+coverage/
+*.log
+*.map
+
+# Runtime Data, Databases & Backups
+data/
+backups/
+*.db
+*.db-*
+*.sqlite*
+
+# Secrets & Certificates
 .env
+.env.*
+.vault_secret
+*.pem
+*.key
+
+# VCS & OS Files
+.git
+.gitignore
 .DS_Store
+Thumbs.db

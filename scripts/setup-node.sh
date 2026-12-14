@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Nexus Connect — Production Ubuntu Node Setup Script (Ubuntu 20.04 / 22.04 / 24.04)
+# NextShield SSH — Production Ubuntu Node Setup Script (Ubuntu 20.04 / 22.04 / 24.04)
 # Configures:
 #   1. TCP BBR & kernel network throughput tuning
 #   2. OpenSSH (Ubuntu 24.04 ssh.socket + sshd_config.d safe configuration)
-#   3. Dropbear lightweight secondary SSH daemon
+#   3. Dropbear lightweight secondary SSH daemon (port-22 dpkg race safe)
 #   4. BadVPN UDPGW (UDP over TCP for VoIP & gaming)
 #   5. Hardened WebSocket-SSH proxy (idle timeout + max concurrency semaphore)
 #   6. Stunnel4 TLS encrypted tunnel wrapper
 #   7. Fail2Ban SSH brute-force protection
-#   8. Loopback/RFC1918 isolation + boot-persistent NEXUS_QUOTA iptables rules
-#   9. Nexus Agent (deduplicated multi-login concurrency & expiry enforcement)
+#   8. IPv4 + IPv6 loopback/private isolation & boot-persistent NEXUS_QUOTA rules
+#   9. NextShield Agent (deduplicated multi-login concurrency & expiry enforcement)
 # ==============================================================================
 set -euo pipefail
 
 if [ "${EUID}" -ne 0 ]; then
-  echo "Error: Please run as root."
+  echo "Error: Please run as root." >&2
   exit 1
 fi
 
@@ -24,25 +24,65 @@ DROPBEAR_PORT=443
 WS_PORT=80
 STUNNEL_PORT=444
 UDPGW_PORT=7300
+PANEL_PORT="${NEXTSHIELD_PORT:-${NEXUS_PORT:-${PORT:-3000}}}"
+ENROLL_URL="${NEXTSHIELD_ENROLL_URL:-}"
+ENROLL_TOKEN="${NEXTSHIELD_ENROLL_TOKEN:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ssh-port) SSH_PORT="$2"; shift 2 ;;
-    --dropbear-port) DROPBEAR_PORT="$2"; shift 2 ;;
-    --ws-port) WS_PORT="$2"; shift 2 ;;
-    --stunnel-port) STUNNEL_PORT="$2"; shift 2 ;;
-    --udpgw-port) UDPGW_PORT="$2"; shift 2 ;;
+    --ssh-port) SSH_PORT="${2:?Missing value for $1}"; shift 2 ;;
+    --dropbear-port) DROPBEAR_PORT="${2:?Missing value for $1}"; shift 2 ;;
+    --ws-port) WS_PORT="${2:?Missing value for $1}"; shift 2 ;;
+    --stunnel-port) STUNNEL_PORT="${2:?Missing value for $1}"; shift 2 ;;
+    --udpgw-port) UDPGW_PORT="${2:?Missing value for $1}"; shift 2 ;;
+    --panel-port) PANEL_PORT="${2:?Missing value for $1}"; shift 2 ;;
+    --enroll-url) ENROLL_URL="${2:?Missing value for $1}"; shift 2 ;;
+    --enroll-token) ENROLL_TOKEN="${2:?Missing value for $1}"; shift 2 ;;
     *) shift ;;
   esac
 done
 
 export DEBIAN_FRONTEND=noninteractive
-echo "[+] Setting up hardened Ubuntu node for Nexus Connect..."
+echo "[+] Setting up hardened Ubuntu node for NextShield SSH..."
+
+# Prevent dpkg postinst from starting Dropbear on default port 22 (occupied by OpenSSH)
+# before we write the configured DROPBEAR_PORT and systemd drop-in.
+CREATED_POLICY_RC=0
+cleanup_policy_rc() {
+  if [ "${CREATED_POLICY_RC}" -eq 1 ] && [ -f /usr/sbin/policy-rc.d ]; then
+    rm -f /usr/sbin/policy-rc.d
+  fi
+}
+trap cleanup_policy_rc EXIT
+
+if [ ! -e /etc/default/dropbear ]; then
+  cat <<EOF > /etc/default/dropbear
+NO_START=1
+DROPBEAR_PORT=${DROPBEAR_PORT}
+DROPBEAR_EXTRA_ARGS="-w -g"
+EOF
+elif grep -qE '^NO_START=' /etc/default/dropbear; then
+  sed -i 's/^NO_START=.*/NO_START=1/' /etc/default/dropbear
+else
+  printf '\nNO_START=1\n' >> /etc/default/dropbear
+fi
+
+if [ ! -e /usr/sbin/policy-rc.d ]; then
+  cat <<'EOF' > /usr/sbin/policy-rc.d
+#!/bin/sh
+exit 101
+EOF
+  chmod +x /usr/sbin/policy-rc.d
+  CREATED_POLICY_RC=1
+fi
 
 apt-get update -y
 apt-get install -y \
   git curl cmake build-essential gcc g++ \
   dropbear stunnel4 fail2ban python3 iptables ufw openssl
+
+cleanup_policy_rc
+CREATED_POLICY_RC=0
 
 # 0. Kernel TCP BBR & high-concurrency socket tuning
 echo "[>] Enabling TCP BBR congestion control and socket tuning..."
@@ -83,7 +123,12 @@ Match Group nexus-vpn
     X11Forwarding no
     AllowAgentForwarding no
     PermitTTY no
+
+Match all
 EOF
+
+# Ensure SSH host keys exist for SHA-256 fingerprint pinning
+ssh-keygen -A >/dev/null 2>&1 || true
 
 # Handle Ubuntu 24.04 systemd socket activation safely
 if systemctl list-unit-files | grep -q "^ssh\.socket"; then
@@ -109,28 +154,61 @@ echo "Authorized SSH tunnel access only." > /etc/nexus-panel/banner.txt
 cat <<EOF > /etc/default/dropbear
 NO_START=0
 DROPBEAR_PORT=${DROPBEAR_PORT}
-DROPBEAR_EXTRA_ARGS="-w -g"
+DROPBEAR_EXTRA_ARGS="-w -g -b /etc/nexus-panel/banner.txt"
 DROPBEAR_BANNER="/etc/nexus-panel/banner.txt"
 EOF
-if [ -d /etc/dropbear ]; then
-  cat <<EOF > /etc/dropbear/dropbear.conf
+
+mkdir -p /etc/dropbear
+cat <<EOF > /etc/dropbear/dropbear.conf
 DROPBEAR_PORT=${DROPBEAR_PORT}
-DROPBEAR_EXTRA_ARGS="-w -g"
+DROPBEAR_EXTRA_ARGS="-w -g -b /etc/nexus-panel/banner.txt"
 DROPBEAR_BANNER="/etc/nexus-panel/banner.txt"
 EOF
-fi
+
+# Ensure systemd dropbear unit honors DROPBEAR_PORT across Ubuntu 20.04/22.04/24.04
+# without hardcoding port so remote port changes via sed continue to apply cleanly.
+DROPBEAR_BIN="$(command -v dropbear || echo /usr/sbin/dropbear)"
+mkdir -p /etc/systemd/system/dropbear.service.d
+cat <<EOF > /etc/systemd/system/dropbear.service.d/override.conf
+[Service]
+EnvironmentFile=-/etc/default/dropbear
+EnvironmentFile=-/etc/dropbear/dropbear.conf
+ExecStart=
+ExecStart=${DROPBEAR_BIN} -EF -p \${DROPBEAR_PORT} \$DROPBEAR_EXTRA_ARGS
+EOF
+
+systemctl daemon-reload
 systemctl enable dropbear
-systemctl restart dropbear || true
+systemctl restart dropbear
 
 # 4. BadVPN UDPGW
 echo "[>] Installing BadVPN UDPGW on 127.0.0.1:${UDPGW_PORT}..."
+BADVPN_REPO="https://github.com/ambrop72/badvpn.git"
+BADVPN_COMMIT="07268f02706e78e282e19641b5d1d41e8e89bf31"
 if [ ! -x /usr/local/bin/badvpn-udpgw ]; then
   rm -rf /usr/src/badvpn /usr/src/badvpn-build
-  git clone --depth 1 https://github.com/ambrop72/badvpn.git /usr/src/badvpn
+  if ! (
+    git clone --depth 1 "${BADVPN_REPO}" /usr/src/badvpn && \
+    git -C /usr/src/badvpn fetch --depth 1 origin "${BADVPN_COMMIT}" && \
+    git -C /usr/src/badvpn checkout --detach "${BADVPN_COMMIT}"
+  ); then
+    echo "[!] Pinned BadVPN fetch failed, falling back to shallow default branch..." >&2
+    rm -rf /usr/src/badvpn
+    git clone --depth 1 "${BADVPN_REPO}" /usr/src/badvpn || {
+      echo "Error: Failed to clone BadVPN repository." >&2
+      exit 1
+    }
+  fi
   mkdir -p /usr/src/badvpn-build
-  cd /usr/src/badvpn-build
-  cmake /usr/src/badvpn -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1
-  make -j"$(nproc)" install
+  (
+    cd /usr/src/badvpn-build
+    cmake /usr/src/badvpn -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1
+    make -j"$(nproc)" install
+  )
+  if [ ! -x /usr/local/bin/badvpn-udpgw ]; then
+    echo "Error: BadVPN UDPGW build succeeded but binary was not installed." >&2
+    exit 1
+  fi
 fi
 
 cat <<EOF > /etc/systemd/system/badvpn.service
@@ -233,7 +311,7 @@ chmod +x /usr/local/bin/nexus-ws-proxy.py
 
 cat <<EOF > /etc/systemd/system/nexus-ws.service
 [Unit]
-Description=Nexus WebSocket-SSH Tunnel Proxy
+Description=NextShield WebSocket-SSH Tunnel Proxy
 After=network.target ssh.service
 
 [Service]
@@ -248,11 +326,20 @@ EOF
 
 # 6. Stunnel4 TLS Wrapper
 echo "[>] Configuring Stunnel4 TLS on port ${STUNNEL_PORT}..."
+mkdir -p /etc/stunnel /var/run/stunnel4
 if [ ! -f /etc/stunnel/nexus.pem ]; then
   openssl req -new -x509 -days 3650 -nodes \
-    -subj "/CN=nexus-tunnel" \
+    -subj "/CN=nextshield-tunnel" \
     -out /etc/stunnel/nexus.pem \
     -keyout /etc/stunnel/nexus.pem
+fi
+if getent group stunnel4 >/dev/null 2>&1; then
+  chown root:stunnel4 /etc/stunnel/nexus.pem
+  chmod 640 /etc/stunnel/nexus.pem
+  chown root:stunnel4 /var/run/stunnel4
+  chmod 775 /var/run/stunnel4
+else
+  chown root:root /etc/stunnel/nexus.pem
   chmod 600 /etc/stunnel/nexus.pem
 fi
 
@@ -283,54 +370,88 @@ bantime = 3600
 findtime = 600
 EOF
 
-# 8. Tunnel User Isolation & Boot-Persistent Quota Firewall Service
-echo "[>] Configuring VPN user network isolation and persistent iptables quota chain..."
+# 8. Tunnel User Isolation (IPv4 + IPv6) & Boot-Persistent Quota Firewall Service
+echo "[>] Configuring IPv4/IPv6 VPN user isolation and persistent iptables quota chains..."
 cat <<EOF > /usr/local/bin/nexus-firewall-restore.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
 UDPGW_PORT="${UDPGW_PORT}"
+PANEL_PORT="${PANEL_PORT}"
 
-if ! command -v iptables >/dev/null 2>&1; then
-  exit 0
+apply_uid_quota_rules() {
+  local bin="\$1"
+  if [ -d /etc/nexus-panel/limits ]; then
+    for f in /etc/nexus-panel/limits/*.json; do
+      [ -e "\$f" ] || continue
+      local uname u_uid
+      uname="\$(basename "\$f" .json)"
+      if id -u "\$uname" >/dev/null 2>&1; then
+        u_uid="\$(id -u "\$uname")"
+        "\${bin}" -C NEXUS_QUOTA -m owner --uid-owner "\$u_uid" -j RETURN 2>/dev/null || \
+          "\${bin}" -A NEXUS_QUOTA -m owner --uid-owner "\$u_uid" -j RETURN
+      fi
+    done
+  fi
+}
+
+if command -v iptables >/dev/null 2>&1; then
+  # A) IPv4: Isolate nexus-vpn users from loopback, link-local, RFC1918 & panel port
+  iptables -N NEXUS_ISOLATE 2>/dev/null || iptables -F NEXUS_ISOLATE
+  iptables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
+    iptables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
+
+  # Allow BadVPN UDPGW on loopback only
+  iptables -A NEXUS_ISOLATE -d 127.0.0.1/32 -p tcp --dport "\${UDPGW_PORT}" -j RETURN
+  iptables -A NEXUS_ISOLATE -d 127.0.0.0/8 -j REJECT
+  iptables -A NEXUS_ISOLATE -d 169.254.0.0/16 -j REJECT
+  iptables -A NEXUS_ISOLATE -d 10.0.0.0/8 -j REJECT
+  iptables -A NEXUS_ISOLATE -d 172.16.0.0/12 -j REJECT
+  iptables -A NEXUS_ISOLATE -d 192.168.0.0/16 -j REJECT
+  if [ -n "\${PANEL_PORT}" ] && [ "\${PANEL_PORT}" != "80" ] && [ "\${PANEL_PORT}" != "443" ]; then
+    iptables -A NEXUS_ISOLATE -p tcp --dport "\${PANEL_PORT}" -j REJECT
+  fi
+  iptables -A NEXUS_ISOLATE -j RETURN
+
+  # B) IPv4: NEXUS_QUOTA accounting chain & per-user UID rules
+  iptables -N NEXUS_QUOTA 2>/dev/null || true
+  iptables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || iptables -I OUTPUT 2 -j NEXUS_QUOTA
+  apply_uid_quota_rules iptables
 fi
 
-# A) Isolate nexus-vpn users from reaching localhost services (e.g. panel port 3000) & private RFC1918 networks
-iptables -N NEXUS_ISOLATE 2>/dev/null || iptables -F NEXUS_ISOLATE
-iptables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
-  iptables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
+if command -v ip6tables >/dev/null 2>&1; then
+  # C) IPv6: Mirror NEXUS_ISOLATE to prevent IPv6 loopback/ULA/link-local/panel bypass
+  ip6tables -N NEXUS_ISOLATE 2>/dev/null || ip6tables -F NEXUS_ISOLATE
+  ip6tables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
+    ip6tables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
 
-# Allow BadVPN UDPGW on loopback only
-iptables -A NEXUS_ISOLATE -d 127.0.0.1/32 -p tcp --dport "\${UDPGW_PORT}" -j RETURN
-# Block all other loopback, link-local, and RFC1918 destinations for tunnel accounts
-iptables -A NEXUS_ISOLATE -d 127.0.0.0/8 -j REJECT
-iptables -A NEXUS_ISOLATE -d 169.254.0.0/16 -j REJECT
-iptables -A NEXUS_ISOLATE -d 10.0.0.0/8 -j REJECT
-iptables -A NEXUS_ISOLATE -d 172.16.0.0/12 -j REJECT
-iptables -A NEXUS_ISOLATE -d 192.168.0.0/16 -j REJECT
-iptables -A NEXUS_ISOLATE -j RETURN
+  ip6tables -A NEXUS_ISOLATE -d ::1/128 -j REJECT
+  ip6tables -A NEXUS_ISOLATE -d fc00::/7 -j REJECT
+  ip6tables -A NEXUS_ISOLATE -d fe80::/10 -j REJECT
+  if [ -n "\${PANEL_PORT}" ] && [ "\${PANEL_PORT}" != "80" ] && [ "\${PANEL_PORT}" != "443" ]; then
+    ip6tables -A NEXUS_ISOLATE -p tcp --dport "\${PANEL_PORT}" -j REJECT
+  fi
+  ip6tables -A NEXUS_ISOLATE -j RETURN
 
-# B) Ensure NEXUS_QUOTA accounting chain & per-user UID rules survive reboots
-iptables -N NEXUS_QUOTA 2>/dev/null || true
-iptables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || iptables -I OUTPUT 2 -j NEXUS_QUOTA
+  # D) IPv6: Mirror NEXUS_QUOTA accounting chain & per-user UID rules
+  ip6tables -N NEXUS_QUOTA 2>/dev/null || true
+  ip6tables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || ip6tables -I OUTPUT 2 -j NEXUS_QUOTA
+  apply_uid_quota_rules ip6tables
+fi
 
-if [ -d /etc/nexus-panel/limits ]; then
-  for f in /etc/nexus-panel/limits/*.json; do
-    [ -e "\$f" ] || continue
-    uname="\$(basename "\$f" .json)"
-    if id -u "\$uname" >/dev/null 2>&1; then
-      u_uid="\$(id -u "\$uname")"
-      iptables -C NEXUS_QUOTA -m owner --uid-owner "\$u_uid" -j RETURN 2>/dev/null || \
-        iptables -A NEXUS_QUOTA -m owner --uid-owner "\$u_uid" -j RETURN
-    fi
-  done
+# Persist rules when netfilter-persistent or /etc/iptables is present
+if command -v netfilter-persistent >/dev/null 2>&1; then
+  netfilter-persistent save >/dev/null 2>&1 || true
+elif [ -d /etc/iptables ]; then
+  command -v iptables-save >/dev/null 2>&1 && iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+  command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save > /etc/iptables/rules.v6 2>/dev/null || true
 fi
 EOF
 chmod +x /usr/local/bin/nexus-firewall-restore.sh
 
 cat <<EOF > /etc/systemd/system/nexus-firewall.service
 [Unit]
-Description=Nexus Connect Tunnel Isolation & Quota Firewall Restore
+Description=NextShield SSH Tunnel Isolation & Quota Firewall Restore
 After=network.target
 
 [Service]
@@ -342,49 +463,136 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
-# 9. Nexus Concurrency & Quota Enforcement Agent (deduplicated OpenSSH privsep handling)
-echo "[>] Installing Nexus Node Enforcement Agent..."
+# 9. NextShield Concurrency & Quota Enforcement Agent (deduplicated OpenSSH privsep handling)
+echo "[>] Installing NextShield Node Enforcement Agent..."
 cat <<'AGENTEOF' > /usr/local/bin/nexus-agent.py
 #!/usr/bin/env python3
 import glob
 import json
 import os
+import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 
 LIMITS_DIR = "/etc/nexus-panel/limits"
+DROPBEAR_AUTH_RE = re.compile(
+    r"dropbear\[(\d+)\]:\s*(?:password|pubkey)\s+auth succeeded for '([^']+)' from (\[?[0-9a-fA-F:.]+\]?):(\d+)",
+    re.IGNORECASE,
+)
+
+
+def read_dropbear_auth_map():
+    log_text = ""
+    try:
+        log_text = subprocess.check_output(
+            ["journalctl", "-u", "dropbear", "-n", "400", "--no-pager"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        log_text = ""
+
+    if not DROPBEAR_AUTH_RE.search(log_text) and os.path.isfile("/var/log/auth.log"):
+        try:
+            with open("/var/log/auth.log", "r", encoding="utf-8", errors="ignore") as f:
+                lines = f.readlines()[-400:]
+            log_text = "".join(lines)
+        except Exception:
+            log_text = ""
+
+    auth_by_pid = {}
+    for line in log_text.splitlines():
+        m = DROPBEAR_AUTH_RE.search(line)
+        if not m:
+            continue
+        try:
+            pid = int(m.group(1))
+        except ValueError:
+            continue
+        username = m.group(2).strip()
+        client_ip = m.group(3).strip().strip("[]")
+        auth_by_pid[pid] = (username, client_ip)
+    return auth_by_pid
+
+
+def collect_active_sessions():
+    try:
+        ps_out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid=,user=,comm=,args="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return []
+
+    sessions = []
+    seen_openssh = set()
+    dropbear_workers = []
+
+    for line in ps_out.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5:
+            continue
+        pid_s, ppid_s, usr, comm, cmd = parts
+        try:
+            pid = int(pid_s)
+            ppid = int(ppid_s)
+        except ValueError:
+            continue
+
+        if comm == "dropbear" and ppid != 1:
+            dropbear_workers.append(pid)
+            continue
+
+        if usr == "root":
+            continue
+        if cmd.startswith("sshd:"):
+            if "[priv]" in cmd or "[net]" in cmd:
+                continue
+            key = (usr, ppid_s)
+            if key in seen_openssh:
+                continue
+            seen_openssh.add(key)
+            sessions.append({
+                "pid": pid,
+                "username": usr,
+                "clientIp": "",
+                "protocol": "openssh",
+            })
+
+    if dropbear_workers:
+        auth_by_pid = read_dropbear_auth_map()
+        seen_dropbear_pids = set()
+        for pid in dropbear_workers:
+            if pid in seen_dropbear_pids:
+                continue
+            auth = auth_by_pid.get(pid)
+            if not auth:
+                continue
+            username, client_ip = auth
+            if not username or username == "root":
+                continue
+            seen_dropbear_pids.add(pid)
+            sessions.append({
+                "pid": pid,
+                "username": username,
+                "clientIp": client_ip,
+                "protocol": "dropbear",
+            })
+
+    return sessions
+
 
 def enforce_once():
     if not os.path.isdir(LIMITS_DIR):
         return
-    try:
-        ps_out = subprocess.check_output(
-            ["ps", "-eo", "pid=,ppid=,user=,args="], text=True, stderr=subprocess.DEVNULL
-        )
-    except Exception:
-        return
+    active_sessions = collect_active_sessions()
 
     user_sessions = {}
-    seen_keys = set()
-    for line in ps_out.splitlines():
-        parts = line.strip().split(None, 3)
-        if len(parts) < 4:
-            continue
-        pid_s, ppid_s, usr, cmd = parts
-        if usr == "root":
-            continue
-        if cmd.startswith("sshd:") or "dropbear" in cmd:
-            if "[priv]" in cmd or "[net]" in cmd:
-                continue
-            key = (usr, ppid_s)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            try:
-                user_sessions.setdefault(usr, []).append(int(pid_s))
-            except ValueError:
-                pass
+    for sess in active_sessions:
+        user_sessions.setdefault(sess["username"], []).append(sess["pid"])
 
     now = datetime.now(timezone.utc)
     for path in glob.glob(os.path.join(LIMITS_DIR, "*.json")):
@@ -421,6 +629,9 @@ def enforce_once():
                 subprocess.run(["kill", "-9", str(extra_pid)], stderr=subprocess.DEVNULL)
 
 if __name__ == "__main__":
+    if "--sessions" in sys.argv:
+        print(json.dumps(collect_active_sessions()))
+        sys.exit(0)
     while True:
         enforce_once()
         time.sleep(15)
@@ -429,7 +640,7 @@ chmod +x /usr/local/bin/nexus-agent.py
 
 cat <<EOF > /etc/systemd/system/nexus-agent.service
 [Unit]
-Description=Nexus Connect Per-User Concurrency & Expiry Agent
+Description=NextShield SSH Per-User Concurrency & Expiry Agent
 After=network.target
 
 [Service]
@@ -441,8 +652,8 @@ User=root
 WantedBy=multi-user.target
 EOF
 
-# 10. Install interactive & subcommand 'nexus-node' CLI for every managed Ubuntu node
-cat <<'NODECLIEOF' > /usr/local/bin/nexus-node
+# 10. Install interactive & subcommand 'nextshield-node' CLI (+ legacy 'nexus-node' symlink)
+cat <<'NODECLIEOF' > /usr/local/bin/nextshield-node
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -471,7 +682,7 @@ cmd_status() {
   bbr_state="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 'unknown')"
   user_cnt="$(find /etc/nexus-panel/limits -maxdepth 1 -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
 
-  echo -e "${BOLD}=== Nexus Ubuntu Node Status ===${NC}"
+  echo -e "${BOLD}=== NextShield Ubuntu Node Status ===${NC}"
   printf "  %-16s : %b\n" "openssh (ssh)" "$(svc_badge ssh)"
   for svc in "${NODE_SERVICES[@]}"; do
     printf "  %-16s : %b\n" "${svc}" "$(svc_badge "${svc}")"
@@ -518,7 +729,7 @@ cmd_sessions() {
 cmd_firewall() {
   if [ -x /usr/local/bin/nexus-firewall-restore.sh ]; then
     /usr/local/bin/nexus-firewall-restore.sh
-    echo -e "${GREEN}[OK]${NC} NEXUS_ISOLATE and NEXUS_QUOTA firewall rules restored."
+    echo -e "${GREEN}[OK]${NC} IPv4/IPv6 NEXUS_ISOLATE and NEXUS_QUOTA firewall rules restored."
   else
     echo -e "${RED}[ERR]${NC} Firewall restore script not found."
     return 1
@@ -527,7 +738,7 @@ cmd_firewall() {
 
 cmd_doctor() {
   local issues=0
-  echo -e "${BOLD}=== Nexus Node Smart Doctor ===${NC}"
+  echo -e "${BOLD}=== NextShield Node Smart Doctor ===${NC}"
 
   if [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" = "bbr" ]; then
     echo -e "  [${GREEN}OK${NC}] TCP BBR active"
@@ -549,7 +760,7 @@ cmd_doctor() {
 
   if [ -x /usr/local/bin/nexus-firewall-restore.sh ]; then
     /usr/local/bin/nexus-firewall-restore.sh
-    echo -e "  [${GREEN}OK${NC}] Isolation & quota iptables chains active"
+    echo -e "  [${GREEN}OK${NC}] Isolation & quota iptables/ip6tables chains active"
   fi
 
   echo "----------------------------------------------"
@@ -561,7 +772,7 @@ cmd_doctor() {
 }
 
 show_help() {
-  echo "Usage: nexus-node [command]"
+  echo "Usage: nextshield-node [command]"
   echo "  (no args)        Interactive node management menu"
   echo "  status           Show tunnel daemons and node metrics"
   echo "  start            Start all tunnel services"
@@ -569,7 +780,7 @@ show_help() {
   echo "  restart          Restart all tunnel services"
   echo "  logs [service]   Stream logs (default: nexus-ws)"
   echo "  sessions         List active VPN user tunnel sessions"
-  echo "  firewall         Re-apply isolation & quota firewall chains"
+  echo "  firewall         Re-apply IPv4/IPv6 isolation & quota firewall chains"
   echo "  doctor           Self-diagnose and auto-restart failed services"
 }
 
@@ -577,7 +788,7 @@ interactive_menu() {
   while true; do
     echo ""
     echo -e "${BOLD}==============================================${NC}"
-    echo -e "  ${CYAN}${BOLD}Nexus Connect — Ubuntu Node CLI${NC}"
+    echo -e "  ${CYAN}${BOLD}NextShield SSH — Ubuntu Node CLI${NC}"
     echo -e "${BOLD}==============================================${NC}"
     echo "  1) Node Status & Services"
     echo "  2) Start All Tunnel Services"
@@ -625,7 +836,8 @@ case "${1:-}" in
   *) echo "Unknown command: $1"; show_help; exit 1 ;;
 esac
 NODECLIEOF
-chmod +x /usr/local/bin/nexus-node
+chmod +x /usr/local/bin/nextshield-node
+ln -sf /usr/local/bin/nextshield-node /usr/local/bin/nexus-node
 
 # Enable & start all node services
 systemctl daemon-reload
@@ -642,6 +854,18 @@ if command -v ufw >/dev/null 2>&1; then
   ufw allow "${STUNNEL_PORT}/tcp" || true
 fi
 
+# Collect node SHA-256 SSH host key fingerprint for MITM pinning
+HOST_FP="$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 2>/dev/null | awk '{print $2}' || ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub -E sha256 2>/dev/null | awk '{print $2}' || true)"
+
+# Optional direct enrollment callback when --enroll-url & --enroll-token are provided
+if [ -n "${ENROLL_URL}" ] && [ -n "${ENROLL_TOKEN}" ]; then
+  PUBLIC_IP="$(curl -4fsS --max-time 6 https://api.ipify.org 2>/dev/null || curl -4fsS --max-time 6 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')"
+  OS_INFO="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME}" || uname -sr)"
+  ENROLL_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"ip":sys.argv[2],"hostFingerprint":sys.argv[3],"osInfo":sys.argv[4]}))' "${ENROLL_TOKEN}" "${PUBLIC_IP}" "${HOST_FP}" "${OS_INFO}")"
+  curl -fsSL -X POST "${ENROLL_URL}" -H "Content-Type: application/json" -d "${ENROLL_PAYLOAD}" >/dev/null
+  echo "[OK] Node enrolled with control plane (${PUBLIC_IP}, pinned: ${HOST_FP:-TOFU})."
+fi
+
 echo "======================================================================"
 echo "[OK] Hardened Ubuntu Node Setup Complete!"
 echo "     TCP BBR        : Enabled"
@@ -650,7 +874,8 @@ echo "     Dropbear       : ${DROPBEAR_PORT}"
 echo "     WebSocket-SSH  : ${WS_PORT} (max 2000 conns, 300s idle timeout)"
 echo "     Stunnel TLS    : ${STUNNEL_PORT}"
 echo "     BadVPN UDPGW   : 127.0.0.1:${UDPGW_PORT}"
-echo "     Isolation/Quota: Persistent systemd service active"
+echo "     Isolation/Quota: IPv4 + IPv6 persistent systemd service active"
+echo "     Host SSH Key   : ${HOST_FP:-unavailable}"
 echo "     Fail2Ban/Agent : Active"
-echo "     Node CLI Menu  : run 'nexus-node' anytime"
+echo "     Node CLI Menu  : run 'nextshield-node' anytime"
 echo "======================================================================"

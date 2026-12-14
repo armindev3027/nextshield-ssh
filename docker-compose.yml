@@ -1,10 +1,19 @@
+# ==============================================================================
+# NextShield SSH — Docker Compose (Control Plane for Remote Ubuntu SSH Nodes)
+#
+# NOTE: Docker runs the NextShield SSH Control Plane (Web UI, API, SQLite DB,
+# Sync Queue, and remote SSH orchestration). To also provision OpenSSH,
+# Dropbear, BadVPN UDPGW, WebSocket-SSH, and Stunnel4 directly on a VPS host,
+# run `scripts/install-panel.sh` on Ubuntu 20.04/22.04/24.04 instead, or join
+# remote Ubuntu VPS nodes from the panel via 1-Command Auto-Join / SSH Bootstrap.
+# ==============================================================================
 services:
-  nexus-panel:
+  nextshield-panel:
     build: .
-    container_name: nexus-connect
+    container_name: nextshield-ssh
     restart: unless-stopped
     ports:
-      - "${PORT:-3000}:3000"
+      - "${PORT:-3000}:${PORT:-3000}"
     volumes:
       - ./data:/app/data
     env_file:
@@ -12,4 +21,10 @@ services:
         required: false
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - PORT=${PORT:-3000}
+      - HOST=${HOST:-0.0.0.0}
+      - NEXTSHIELD_DATA_DIR=/app/data
+      # Set the following in .env (recommended) or export in your shell:
+      # - VAULT_SECRET=<64-hex-char-secret>
+      # - TRUST_PROXY=loopback
+      # - PANEL_PUBLIC_URL=https://panel.example.com
