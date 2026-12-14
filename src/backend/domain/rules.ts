@@ -84,6 +84,7 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
     'getent group nexus-vpn >/dev/null || groupadd nexus-vpn',
     'mkdir -p /etc/nexus-panel/limits',
     'HAS_IPT=0; if command -v iptables >/dev/null 2>&1; then HAS_IPT=1; iptables -N NEXUS_QUOTA 2>/dev/null || true; iptables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || iptables -I OUTPUT 1 -j NEXUS_QUOTA; fi',
+    'if command -v ip6tables >/dev/null 2>&1; then ip6tables -N NEXUS_QUOTA 2>/dev/null || true; ip6tables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || ip6tables -I OUTPUT 1 -j NEXUS_QUOTA 2>/dev/null || true; fi',
   ];
 
   for (const u of users) {
@@ -126,7 +127,9 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
         ? `usermod -L ${user} && (pkill -9 -u ${user} || true)`
         : `usermod -U ${user} || true`,
       `printf '%s' '${metaB64}' | base64 -d > /etc/nexus-panel/limits/${user}.json`,
-      `if [ "$HAS_IPT" -eq 1 ]; then U_UID=$(id -u ${user}); iptables -C NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN 2>/dev/null || iptables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN; fi`
+      `U_UID=$(id -u ${user})`,
+      `if [ "$HAS_IPT" -eq 1 ]; then iptables -C NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN 2>/dev/null || iptables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN; fi`,
+      `if command -v ip6tables >/dev/null 2>&1; then ip6tables -C NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN 2>/dev/null || ip6tables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN 2>/dev/null || true; fi`
     );
   }
 
@@ -175,6 +178,14 @@ export function computeNetworkMbps(
   return { networkInMbps: inMbps, networkOutMbps: outMbps };
 }
 
+function formatUriHost(ip: string): string {
+  const trimmed = ip.trim();
+  if (trimmed.includes(':') && !(trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
 /**
  * Build standard Base64-encoded SSH URI subscription feed for clients (NetMod / NPV Tunnel / HTTP Custom).
  */
@@ -185,7 +196,76 @@ export function buildBase64SubscriptionFeed(
 ): string {
   const lines = nodes.map(
     n =>
-      `ssh://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${n.ip}:${n.sshPort}#${encodeURIComponent(n.name)}`
+      `ssh://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${formatUriHost(n.ip)}:${n.sshPort}#${encodeURIComponent(n.name)}`
   );
   return Buffer.from(lines.join('\n'), 'utf8').toString('base64');
+}
+
+export interface ParsedDropbearSession {
+  pid: number;
+  username: string;
+  clientIp: string;
+  protocol: 'dropbear';
+}
+
+const DROPBEAR_AUTH_LINE_RE =
+  /dropbear\[(\d+)\]:\s*(?:password|pubkey)\s+auth succeeded for '([^']+)' from (\[?[0-9a-fA-F:.]+\]?):(\d+)/i;
+
+/**
+ * Correlate live Dropbear worker PIDs (`ppid > 1`, `comm === 'dropbear'`) with
+ * recent Dropbear authentication logs to resolve real tunnel username and client IP.
+ */
+export function parseDropbearSessions(
+  psOutput: string,
+  authLogOutput: string
+): ParsedDropbearSession[] {
+  const livePids: number[] = [];
+  const seenLivePids = new Set<number>();
+
+  for (const line of psOutput.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 3) continue;
+    const pid = Number(parts[0]);
+    const ppid = Number(parts[1]);
+    const comm = parts[2];
+    if (!Number.isInteger(pid) || pid <= 1) continue;
+    if (!Number.isInteger(ppid) || ppid <= 1) continue;
+    if (comm !== 'dropbear') continue;
+    if (!seenLivePids.has(pid)) {
+      seenLivePids.add(pid);
+      livePids.push(pid);
+    }
+  }
+
+  if (livePids.length === 0) return [];
+
+  const authByPid = new Map<number, { username: string; clientIp: string }>();
+  for (const line of authLogOutput.split(/\r?\n/)) {
+    const match = DROPBEAR_AUTH_LINE_RE.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 1) continue;
+    const username = match[2].trim();
+    let clientIp = match[3].trim();
+    if (clientIp.startsWith('[') && clientIp.endsWith(']')) {
+      clientIp = clientIp.slice(1, -1);
+    }
+    authByPid.set(pid, { username, clientIp });
+  }
+
+  const sessions: ParsedDropbearSession[] = [];
+  for (const pid of livePids) {
+    const auth = authByPid.get(pid);
+    if (!auth) continue;
+    if (auth.username === 'root' || !isValidLinuxUsername(auth.username)) continue;
+    sessions.push({
+      pid,
+      username: auth.username,
+      clientIp: auth.clientIp,
+      protocol: 'dropbear',
+    });
+  }
+  return sessions;
 }

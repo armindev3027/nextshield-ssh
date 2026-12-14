@@ -3,7 +3,8 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import crypto from 'crypto';
 import os from 'os';
-import { decryptSecret } from '../crypto';
+import { getConfig } from '../config';
+import { tryDecryptSecret } from '../crypto';
 import { getDb, getOrCreateControlPlaneKey } from '../db';
 import {
   isValidIpAddress,
@@ -19,6 +20,7 @@ import {
   buildBatchUserSyncScript,
   computeNetworkMbps,
   NetByteSample,
+  parseDropbearSessions,
 } from '../domain/rules';
 
 const execAsync = promisify(exec);
@@ -113,19 +115,18 @@ export interface ParsedSession {
 
 class NodeExecutor {
   private pool: Map<number, NodeSSH> = new Map();
+  private connecting: Map<string, Promise<NodeSSH>> = new Map();
   private netSamples: Map<number, NetByteSample> = new Map();
-  private readonly isRealUbuntuRoot: boolean;
 
-  constructor() {
+  private isRealRoot(): boolean {
     const isLinux = process.platform === 'linux';
     const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-    const forceSandbox = process.env.NEXUS_SANDBOX_MODE === 'true';
-    // In containerized preview sandboxes /etc/ssh/sshd_config or systemctl is typically unavailable
-    this.isRealUbuntuRoot = isLinux && isRoot && !forceSandbox && process.env.NEXUS_ENABLE_HOST_EXEC === 'true';
+    return isLinux && isRoot;
   }
 
   public isHostExecutionEnabled(): boolean {
-    return this.isRealUbuntuRoot;
+    const cfg = getConfig();
+    return this.isRealRoot() && !cfg.sandboxMode && cfg.hostExecEnabled;
   }
 
   private formatHostFingerprint(hashedOrHex: string | Buffer): string {
@@ -133,12 +134,56 @@ class NodeExecutor {
       return `SHA256:${hashedOrHex.toString('base64').replace(/=+$/, '')}`;
     }
     const str = String(hashedOrHex || '').trim();
-    if (str.startsWith('SHA256:')) return str;
+    if (str.startsWith('SHA256:')) return `SHA256:${str.slice(7).replace(/=+$/, '')}`;
     // ssh2 passes hex-encoded SHA-256 when hostHash === 'sha256'
     if (/^[0-9a-fA-F]{64}$/.test(str)) {
       return `SHA256:${Buffer.from(str, 'hex').toString('base64').replace(/=+$/, '')}`;
     }
-    return `SHA256:${str}`;
+    return `SHA256:${str.replace(/=+$/, '')}`;
+  }
+
+  private verifyFingerprint(expectedRaw: string, hashValue: string | Buffer): { matched: boolean; observed: string } {
+    const observed = this.formatHostFingerprint(hashValue);
+    const expected = expectedRaw.trim();
+    if (!expected) {
+      return { matched: true, observed };
+    }
+    const normalizedExpected = this.formatHostFingerprint(expected);
+    const a = Buffer.from(normalizedExpected, 'utf8');
+    const b = Buffer.from(observed, 'utf8');
+    return {
+      matched: a.length === b.length && crypto.timingSafeEqual(a, b),
+      observed,
+    };
+  }
+
+  private async execSshWithTimeout(
+    ssh: NodeSSH,
+    command: string,
+    timeoutMs: number
+  ): Promise<{ stdout: string; stderr: string; code: number | null; timedOut: boolean }> {
+    const effectiveTimeout = Math.max(1000, timeoutMs || 30000);
+    let timer: NodeJS.Timeout | undefined;
+    const execPromise = ssh.execCommand(command);
+    // Prevent unhandled rejection if timeout fires first and connection is disposed
+    execPromise.catch(() => {});
+    try {
+      return await Promise.race([
+        execPromise.then(r => ({
+          stdout: r.stdout,
+          stderr: r.stderr,
+          code: r.code,
+          timedOut: false as const,
+        })),
+        new Promise<{ stdout: string; stderr: string; code: number | null; timedOut: true }>(resolve => {
+          timer = setTimeout(() => {
+            resolve({ stdout: '', stderr: 'SSH command timed out', code: 124, timedOut: true });
+          }, effectiveTimeout);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   private async getRemoteConnection(server: ServerRecord): Promise<NodeSSH> {
@@ -151,53 +196,73 @@ class NodeExecutor {
       this.pool.delete(server.id);
     }
 
-    const ssh = new NodeSSH();
-    const pinnedFp = (server.host_fingerprint || '').trim();
-    let observedFp = '';
-
-    const connectOpts: Record<string, unknown> = {
-      host: server.ip,
-      port: server.ssh_port || 22,
-      username: server.ssh_username || 'root',
-      readyTimeout: 8000,
-      keepaliveInterval: 15000,
-      keepaliveCountMax: 3,
-      hostHash: 'sha256',
-      hostVerifier: (hashValue: string) => {
-        observedFp = this.formatHostFingerprint(hashValue);
-        if (!pinnedFp) {
-          // Trust On First Use (TOFU): persist fingerprint immediately
-          try {
-            getDb()
-              .prepare('UPDATE servers SET host_fingerprint = ? WHERE id = ?')
-              .run(observedFp, server.id);
-            server.host_fingerprint = observedFp;
-          } catch {
-            // ignore db write failure during handshake
-          }
-          return true;
-        }
-        const a = Buffer.from(pinnedFp, 'utf8');
-        const b = Buffer.from(observedFp, 'utf8');
-        return a.length === b.length && crypto.timingSafeEqual(a, b);
-      },
-    };
-
-    if (server.auth_type === 'managed_key') {
-      const managed = getOrCreateControlPlaneKey();
-      connectOpts.privateKey = managed.privateKey;
-    } else {
-      const secret = decryptSecret(server.encrypted_secret);
-      if (server.auth_type === 'key' && secret) {
-        connectOpts.privateKey = secret;
-      } else if (secret) {
-        connectOpts.password = secret;
-      }
+    const inFlightKey = String(server.id);
+    const inFlight = this.connecting.get(inFlightKey);
+    if (inFlight) {
+      return inFlight;
     }
 
-    await ssh.connect(connectOpts as any);
-    this.pool.set(server.id, ssh);
-    return ssh;
+    const connectPromise = (async (): Promise<NodeSSH> => {
+      const ssh = new NodeSSH();
+      const pinnedFp = (server.host_fingerprint || '').trim();
+
+      const connectOpts: Record<string, unknown> = {
+        host: server.ip,
+        port: server.ssh_port || 22,
+        username: server.ssh_username || 'root',
+        readyTimeout: 8000,
+        keepaliveInterval: 15000,
+        keepaliveCountMax: 3,
+        hostHash: 'sha256',
+        hostVerifier: (hashValue: string | Buffer) => {
+          const { matched, observed } = this.verifyFingerprint(pinnedFp, hashValue);
+          if (!pinnedFp) {
+            // Trust On First Use (TOFU): persist fingerprint immediately
+            try {
+              getDb()
+                .prepare('UPDATE servers SET host_fingerprint = ? WHERE id = ?')
+                .run(observed, server.id);
+              server.host_fingerprint = observed;
+            } catch {
+              // ignore db write failure during handshake
+            }
+          }
+          return matched;
+        },
+      };
+
+      if (server.auth_type === 'managed_key') {
+        const managed = getOrCreateControlPlaneKey();
+        connectOpts.privateKey = managed.privateKey;
+      } else {
+        const dec = tryDecryptSecret(server.encrypted_secret);
+        if (!dec.ok) {
+          throw new Error(`Vault decryption failed for server '${server.name}' (#${server.id}); check VAULT_SECRET`);
+        }
+        if (!dec.value) {
+          throw new Error(`Missing SSH credentials for server '${server.name}' (#${server.id})`);
+        }
+        if (server.auth_type === 'key') {
+          connectOpts.privateKey = dec.value;
+        } else {
+          connectOpts.password = dec.value;
+        }
+      }
+
+      try {
+        await ssh.connect(connectOpts as any);
+        this.pool.set(server.id, ssh);
+        return ssh;
+      } catch (err) {
+        ssh.dispose();
+        throw err;
+      } finally {
+        this.connecting.delete(inFlightKey);
+      }
+    })();
+
+    this.connecting.set(inFlightKey, connectPromise);
+    return connectPromise;
   }
 
   /**
@@ -210,22 +275,49 @@ class NodeExecutor {
     authType: 'local' | 'managed_key' | 'key' | 'password';
     secret?: string;
     expectedFingerprint?: string;
+    hostFingerprint?: string;
   }): Promise<ConnectionTestResult> {
     const started = Date.now();
+    const cfg = getConfig();
     if (params.authType === 'local') {
+      if (cfg.sandboxMode) {
+        return {
+          ok: true,
+          sandbox: true,
+          latencyMs: 1,
+          osInfo: `${os.type()} ${os.release()}`,
+          hostFingerprint: 'LOCAL-UNIX-DIRECT',
+          isRoot: false,
+        };
+      }
+      const hostExec = this.isHostExecutionEnabled();
       return {
-        ok: true,
-        sandbox: !this.isRealUbuntuRoot,
+        ok: hostExec,
+        sandbox: false,
         latencyMs: 1,
         osInfo: `${os.type()} ${os.release()}`,
         hostFingerprint: 'LOCAL-UNIX-DIRECT',
-        isRoot: this.isRealUbuntuRoot,
+        isRoot: this.isRealRoot(),
+        ...(hostExec
+          ? {}
+          : { error: 'Local host execution disabled (requires Linux root and NEXTSHIELD_ENABLE_HOST_EXEC=true)' }),
+      };
+    }
+
+    if (cfg.sandboxMode) {
+      return {
+        ok: true,
+        sandbox: true,
+        latencyMs: 1,
+        osInfo: 'Ubuntu 24.04 LTS (Sandbox)',
+        hostFingerprint: (params.hostFingerprint ?? params.expectedFingerprint ?? '').trim() || 'SHA256:SANDBOX-FINGERPRINT',
+        isRoot: true,
       };
     }
 
     const ssh = new NodeSSH();
     let observedFp = '';
-    const expected = (params.expectedFingerprint || '').trim();
+    const expected = (params.hostFingerprint ?? params.expectedFingerprint ?? '').trim();
 
     try {
       const connectOpts: Record<string, unknown> = {
@@ -234,12 +326,10 @@ class NodeExecutor {
         username: params.sshUsername || 'root',
         readyTimeout: 7000,
         hostHash: 'sha256',
-        hostVerifier: (hashValue: string) => {
-          observedFp = this.formatHostFingerprint(hashValue);
-          if (!expected) return true;
-          const a = Buffer.from(expected, 'utf8');
-          const b = Buffer.from(observedFp, 'utf8');
-          return a.length === b.length && crypto.timingSafeEqual(a, b);
+        hostVerifier: (hashValue: string | Buffer) => {
+          const { matched, observed } = this.verifyFingerprint(expected, hashValue);
+          observedFp = observed;
+          return matched;
         },
       };
 
@@ -252,10 +342,24 @@ class NodeExecutor {
       }
 
       await ssh.connect(connectOpts as any);
-      const probe = await ssh.execCommand(
-        `printf "%s|%s" "$(id -u)" "$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"`
+      const probe = await this.execSshWithTimeout(
+        ssh,
+        `printf "%s|%s" "$(id -u)" "$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"`,
+        cfg.sshCommandTimeoutMs
       );
       ssh.dispose();
+
+      if (probe.timedOut) {
+        return {
+          ok: false,
+          sandbox: false,
+          latencyMs: Math.max(1, Date.now() - started),
+          osInfo: '',
+          hostFingerprint: observedFp,
+          isRoot: false,
+          error: 'SSH command timed out',
+        };
+      }
 
       const [uidStr, osName] = probe.stdout.trim().split('|');
       return {
@@ -270,7 +374,7 @@ class NodeExecutor {
       ssh.dispose();
       return {
         ok: false,
-        sandbox: !this.isRealUbuntuRoot,
+        sandbox: false,
         latencyMs: Math.max(1, Date.now() - started),
         osInfo: '',
         hostFingerprint: observedFp,
@@ -339,6 +443,8 @@ class NodeExecutor {
     secret: string;
     controlPublicKey: string;
     setupScriptB64: string;
+    hostFingerprint?: string;
+    expectedFingerprint?: string;
     ports: {
       sshPort: number;
       dropbearPort: number;
@@ -355,6 +461,19 @@ class NodeExecutor {
     error?: string;
   }> {
     const started = Date.now();
+    const cfg = getConfig();
+    const expected = (params.hostFingerprint ?? params.expectedFingerprint ?? '').trim();
+
+    if (cfg.sandboxMode) {
+      return {
+        ok: true,
+        sandbox: true,
+        hostFingerprint: expected || 'SHA256:SANDBOX-FINGERPRINT',
+        osInfo: 'Ubuntu 24.04 LTS (Sandbox)',
+        latencyMs: 1,
+      };
+    }
+
     const ssh = new NodeSSH();
     let observedFp = '';
 
@@ -365,9 +484,10 @@ class NodeExecutor {
         username: params.sshUsername || 'root',
         readyTimeout: 10000,
         hostHash: 'sha256',
-        hostVerifier: (hashValue: string) => {
-          observedFp = this.formatHostFingerprint(hashValue);
-          return true;
+        hostVerifier: (hashValue: string | Buffer) => {
+          const { matched, observed } = this.verifyFingerprint(expected, hashValue);
+          observedFp = observed;
+          return matched;
         },
       };
 
@@ -422,7 +542,7 @@ class NodeExecutor {
       ssh.dispose();
       return {
         ok: false,
-        sandbox: !this.isRealUbuntuRoot,
+        sandbox: false,
         hostFingerprint: observedFp,
         osInfo: '',
         latencyMs: Math.max(1, Date.now() - started),
@@ -433,11 +553,13 @@ class NodeExecutor {
 
   /**
    * Execute an already-validated command on a local or remote Ubuntu node.
-   * Falls back cleanly to sandbox mode when running outside a root Ubuntu host.
+   * Only simulates sandbox output when config.sandboxMode === true.
    */
   public async run(server: ServerRecord, command: string): Promise<ExecResult> {
+    const cfg = getConfig();
+
     if (server.mode === 'local') {
-      if (!this.isRealUbuntuRoot) {
+      if (cfg.sandboxMode) {
         return {
           ok: true,
           sandbox: true,
@@ -446,9 +568,18 @@ class NodeExecutor {
           code: 0,
         };
       }
+      if (!this.isHostExecutionEnabled()) {
+        return {
+          ok: false,
+          sandbox: false,
+          stdout: '',
+          stderr: 'Local host execution disabled (requires Linux root and NEXTSHIELD_ENABLE_HOST_EXEC=true)',
+          code: 1,
+        };
+      }
       try {
         const { stdout, stderr } = await execAsync(command, {
-          timeout: 20000,
+          timeout: cfg.sshCommandTimeoutMs || 30000,
           maxBuffer: 1024 * 1024,
         });
         return { ok: true, sandbox: false, stdout: stdout.trim(), stderr: stderr.trim(), code: 0 };
@@ -463,10 +594,30 @@ class NodeExecutor {
       }
     }
 
+    if (cfg.sandboxMode) {
+      return {
+        ok: true,
+        sandbox: true,
+        stdout: '',
+        stderr: '',
+        code: 0,
+      };
+    }
+
     // Remote node over SSH
     try {
       const ssh = await this.getRemoteConnection(server);
-      const res = await ssh.execCommand(command);
+      const res = await this.execSshWithTimeout(ssh, command, cfg.sshCommandTimeoutMs);
+      if (res.timedOut) {
+        this.dispose(server.id);
+        return {
+          ok: false,
+          sandbox: false,
+          stdout: '',
+          stderr: 'SSH command timed out',
+          code: 124,
+        };
+      }
       const code = typeof res.code === 'number' ? res.code : 0;
       return {
         ok: code === 0,
@@ -477,15 +628,6 @@ class NodeExecutor {
       };
     } catch (err: any) {
       this.dispose(server.id);
-      if (!this.isRealUbuntuRoot) {
-        return {
-          ok: true,
-          sandbox: true,
-          stdout: '',
-          stderr: err?.message || 'Remote node unreachable in preview sandbox',
-          code: 0,
-        };
-      }
       return {
         ok: false,
         sandbox: false,
@@ -556,6 +698,7 @@ class NodeExecutor {
       `printf '%s' '${limitMetadataB64}' | base64 -d > /etc/nexus-panel/limits/${user}.json`,
       `USER_UID=$(id -u ${user})`,
       `if command -v iptables >/dev/null 2>&1; then iptables -N NEXUS_QUOTA 2>/dev/null || true; iptables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || iptables -I OUTPUT 1 -j NEXUS_QUOTA; iptables -C NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || iptables -A NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN; fi`,
+      `if command -v ip6tables >/dev/null 2>&1; then ip6tables -N NEXUS_QUOTA 2>/dev/null || true; ip6tables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || ip6tables -I OUTPUT 1 -j NEXUS_QUOTA 2>/dev/null || true; ip6tables -C NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || ip6tables -A NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi`,
     ].join(' && ');
 
     return this.run(server, script);
@@ -571,7 +714,7 @@ class NodeExecutor {
     chunkSize = 50
   ): Promise<{ ok: boolean; syncedCount: number; failedCount: number; sandbox: boolean; stderr: string }> {
     if (users.length === 0) {
-      return { ok: true, syncedCount: 0, failedCount: 0, sandbox: !this.isRealUbuntuRoot, stderr: '' };
+      return { ok: true, syncedCount: 0, failedCount: 0, sandbox: getConfig().sandboxMode, stderr: '' };
     }
 
     let syncedCount = 0;
@@ -611,6 +754,7 @@ class NodeExecutor {
       `USER_UID=$(id -u ${username});`,
       `pkill -9 -u ${username} || true;`,
       `if command -v iptables >/dev/null 2>&1; then iptables -D NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi;`,
+      `if command -v ip6tables >/dev/null 2>&1; then ip6tables -D NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi;`,
       `userdel -f ${username} || true;`,
       `fi`,
       `rm -f /etc/nexus-panel/limits/${username}.json`,
@@ -651,35 +795,9 @@ class NodeExecutor {
       `echo "$CPU|$RAM|$DISK|$UP|$SVC_SSH|$SVC_DB|$SVC_UDP|$SVC_WS|$SVC_ST|$SVC_F2B|$NET_BYTES"`,
     ].join('; ');
 
-    const started = Date.now();
-    const res = await this.run(server, probeCmd);
-    const latencyMs = Math.max(1, Date.now() - started);
-
-    if (!res.sandbox && !res.ok) {
-      return {
-        cpuUsage: 0,
-        ramUsage: 0,
-        diskUsage: 0,
-        uptime: '',
-        networkIn: 0,
-        networkOut: 0,
-        services: {
-          openssh: 'inactive',
-          dropbear: 'inactive',
-          udpgw: 'inactive',
-          ws: 'inactive',
-          stunnel: 'inactive',
-          fail2ban: 'inactive',
-        },
-        sandbox: false,
-        reachable: false,
-        latencyMs,
-        error: res.stderr || 'SSH unreachable',
-      };
-    }
-
-    if (res.sandbox || !res.stdout) {
-      // Read real local Node process/host OS telemetry when in local mode so preview reflects live host stats
+    const cfg = getConfig();
+    if (cfg.sandboxMode) {
+      // Read real local Node process/host OS telemetry only when explicitly running in sandboxMode
       const totalMem = os.totalmem();
       const freeMem = os.freemem();
       const ramPct = totalMem > 0 ? Number((((totalMem - freeMem) / totalMem) * 100).toFixed(1)) : 32.4;
@@ -707,7 +825,36 @@ class NodeExecutor {
         },
         sandbox: true,
         reachable: true,
-        latencyMs: server.mode === 'local' ? 1 : Math.min(45, latencyMs),
+        latencyMs: 1,
+      };
+    }
+
+    const started = Date.now();
+    const res = await this.run(server, probeCmd);
+    const latencyMs = Math.max(1, Date.now() - started);
+
+    if (!res.ok || !res.stdout) {
+      const errMsg = res.stderr || (!res.stdout ? 'Metrics probe returned empty output' : 'SSH unreachable');
+      console.error(`[NodeExecutor] collectMetrics failed for ${server.name} (${server.ip}): ${errMsg}`);
+      return {
+        cpuUsage: 0,
+        ramUsage: 0,
+        diskUsage: 0,
+        uptime: '',
+        networkIn: 0,
+        networkOut: 0,
+        services: {
+          openssh: 'inactive',
+          dropbear: 'inactive',
+          udpgw: 'inactive',
+          ws: 'inactive',
+          stunnel: 'inactive',
+          fail2ban: 'inactive',
+        },
+        sandbox: false,
+        reachable: false,
+        latencyMs,
+        error: errMsg,
       };
     }
 
@@ -749,7 +896,9 @@ class NodeExecutor {
     };
   }
 
-  public async readLiveSessions(server: ServerRecord): Promise<{ sessions: ParsedSession[]; sandbox: boolean }> {
+  public async readLiveSessions(
+    server: ServerRecord
+  ): Promise<{ sessions: ParsedSession[]; sandbox: boolean; ok?: boolean; error?: string }> {
     // Parse active sshd and dropbear user sessions while deduplicating OpenSSH privilege-separation children
     const cmd = [
       `python3 -c '`,
@@ -776,53 +925,94 @@ class NodeExecutor {
       `    print(f"{pid}|{usr}|{peer}|{proto}");`,
       `'`,
     ].join(' ');
-    const res = await this.run(server, cmd);
-    if (res.sandbox || !res.ok) {
-      return { sessions: [], sandbox: true };
+    const SEP_PS = '===NEXUS_DROPBEAR_PS===';
+    const SEP_LOG = '===NEXUS_DROPBEAR_LOG===';
+    const combinedCmd = [
+      cmd,
+      `printf '\\n${SEP_PS}\\n'`,
+      `ps -eo pid=,ppid=,comm= 2>/dev/null || true`,
+      `printf '\\n${SEP_LOG}\\n'`,
+      `DB_LOG=$(journalctl -u dropbear -n 400 --no-pager 2>/dev/null || true); if ! printf '%s\\n' "$DB_LOG" | grep -qi "auth succeeded"; then tail -n 400 /var/log/auth.log 2>/dev/null || true; else printf '%s\\n' "$DB_LOG"; fi`,
+    ].join('; ');
+
+    const res = await this.run(server, combinedCmd);
+    if (res.sandbox) {
+      return { sessions: [], sandbox: true, ok: true };
+    }
+    if (!res.ok) {
+      return { sessions: [], sandbox: false, ok: false, error: res.stderr || 'Failed to read live sessions' };
     }
 
+    const [sessionPart = '', restAfterPs = ''] = res.stdout.split(SEP_PS);
+    const [psOutput = '', authLogOutput = ''] = restAfterPs.split(SEP_LOG);
+
     const sessions: ParsedSession[] = [];
-    for (const line of res.stdout.split('\n')) {
+    const seenPids = new Set<number>();
+    const nowIso = new Date().toISOString();
+
+    for (const line of sessionPart.split('\n')) {
       const trimmed = line.trim();
       if (!trimmed) continue;
       const [pidStr, user, clientIp, protocol] = trimmed.split('|');
       const pid = Number(pidStr);
       if (!Number.isInteger(pid) || !user) continue;
+      if (seenPids.has(pid)) continue;
+      seenPids.add(pid);
       sessions.push({
         username: user,
         pid,
         clientIp: clientIp || 'Connected',
         protocol: protocol === 'dropbear' ? 'dropbear' : 'openssh',
-        startedAt: new Date().toISOString(),
+        startedAt: nowIso,
       });
     }
-    return { sessions, sandbox: false };
+
+    for (const dbSess of parseDropbearSessions(psOutput, authLogOutput)) {
+      if (seenPids.has(dbSess.pid)) continue;
+      seenPids.add(dbSess.pid);
+      sessions.push({
+        username: dbSess.username,
+        pid: dbSess.pid,
+        clientIp: dbSess.clientIp || 'Connected',
+        protocol: 'dropbear',
+        startedAt: nowIso,
+      });
+    }
+
+    return { sessions, sandbox: false, ok: true };
   }
 
   /**
-   * Read per-user byte deltas from the iptables NEXUS_QUOTA chain and atomically zero counters.
+   * Read per-user byte deltas from the iptables/ip6tables NEXUS_QUOTA chains and atomically zero counters.
    */
-  public async collectUserTrafficDeltas(server: ServerRecord): Promise<{ deltas: Record<string, number>; sandbox: boolean }> {
+  public async collectUserTrafficDeltas(
+    server: ServerRecord
+  ): Promise<{ deltas: Record<string, number>; sandbox: boolean; ok?: boolean; error?: string }> {
     const cmd = [
-      `if command -v iptables >/dev/null 2>&1 && iptables -L NEXUS_QUOTA -n >/dev/null 2>&1; then`,
       `python3 -c '`,
-      `import pwd, re, subprocess;`,
-      `out = subprocess.check_output(["iptables", "-L", "NEXUS_QUOTA", "-v", "-n", "-x"], text=True, stderr=subprocess.DEVNULL);`,
-      `subprocess.run(["iptables", "-Z", "NEXUS_QUOTA"], stderr=subprocess.DEVNULL);`,
-      `for line in out.splitlines():`,
-      `  m = re.search(r"^\\s*\\d+\\s+(\\d+)\\s+RETURN\\s+.*owner UID match\\s+(\\d+)", line);`,
-      `  if not m: continue;`,
-      `  b, uid = int(m.group(1)), int(m.group(2));`,
-      `  if b <= 0: continue;`,
-      `  try: print(f"{pwd.getpwuid(uid).pw_name}|{b}");`,
-      `  except KeyError: pass;`,
+      `import pwd, re, shutil, subprocess;`,
+      `outputs = [];`,
+      `for bin_name in ("iptables", "ip6tables"):`,
+      `  if not shutil.which(bin_name): continue;`,
+      `  try: outputs.append(subprocess.check_output([bin_name, "-L", "NEXUS_QUOTA", "-v", "-n", "-x", "-Z"], text=True, stderr=subprocess.DEVNULL));`,
+      `  except subprocess.CalledProcessError: pass;`,
+      `for out in outputs:`,
+      `  for line in out.splitlines():`,
+      `    m = re.search(r"^\\s*\\d+\\s+(\\d+)\\s+RETURN\\s+.*owner UID match\\s+(\\d+)", line);`,
+      `    if not m: continue;`,
+      `    b, uid = int(m.group(1)), int(m.group(2));`,
+      `    if b <= 0: continue;`,
+      `    try: print(f"{pwd.getpwuid(uid).pw_name}|{b}");`,
+      `    except KeyError: pass;`,
       `'`,
-      `fi`,
     ].join(' ');
 
     const res = await this.run(server, cmd);
-    if (res.sandbox || !res.ok) {
-      return { deltas: {}, sandbox: true };
+    if (res.sandbox) {
+      return { deltas: {}, sandbox: true, ok: true };
+    }
+    if (!res.ok) {
+      return { deltas: {}, sandbox: false, ok: false, error: res.stderr || 'Failed to collect traffic deltas' };
     }
 
     const deltas: Record<string, number> = {};
@@ -835,7 +1025,7 @@ class NodeExecutor {
         deltas[username] = (deltas[username] || 0) + bytes;
       }
     }
-    return { deltas, sandbox: false };
+    return { deltas, sandbox: false, ok: true };
   }
 
   /**
@@ -859,7 +1049,7 @@ class NodeExecutor {
           `printf 'Port %d\\nAllowTcpForwarding yes\\nTCPKeepAlive yes\\nMaxStartups 100:30:500\\nMaxSessions 100\\n' ${port} > /etc/ssh/sshd_config.d/99-nexus.conf`,
           `printf '[Socket]\\nListenStream=\\nListenStream=%d\\n' ${port} > /etc/systemd/system/ssh.socket.d/override.conf`,
           `sshd -t`,
-          `if [ -f /etc/systemd/system/nexus-ws.service ]; then sed -i 's/--target 127\\.0\\.0\\.1:[0-9]\\+/--target 127.0.0.1:${port}/' /etc/systemd/system/nexus-ws.service; fi`,
+          `if [ -f /etc/systemd/system/nexus-ws.service ]; then sed -i -E "s/--target (127\\.0\\.0\\.1:)?[0-9]+/--target ${port}/g" /etc/systemd/system/nexus-ws.service; fi`,
           `if [ -f /etc/stunnel/stunnel.conf ]; then sed -i 's/^connect = 127\\.0\\.0\\.1:.*/connect = 127.0.0.1:${port}/' /etc/stunnel/stunnel.conf; fi`,
           `if [ -f /etc/fail2ban/jail.local ]; then sed -i 's/^port = .*/port = ${port}/' /etc/fail2ban/jail.local; fi`,
           `systemctl daemon-reload`,
@@ -874,7 +1064,7 @@ class NodeExecutor {
       if (action === 'restart') {
         return this.run(server, `sshd -t && (systemctl restart ssh || systemctl restart sshd)`);
       }
-      return { ok: true, sandbox: !this.isRealUbuntuRoot, stdout: 'OpenSSH verified', stderr: '', code: 0 };
+      return { ok: true, sandbox: getConfig().sandboxMode, stdout: 'OpenSSH verified', stderr: '', code: 0 };
     }
 
     if (protocol === 'dropbear') {
@@ -945,7 +1135,7 @@ class NodeExecutor {
       }
     }
 
-    return { ok: true, sandbox: !this.isRealUbuntuRoot, stdout: 'Completed', stderr: '', code: 0 };
+    return { ok: true, sandbox: getConfig().sandboxMode, stdout: 'Completed', stderr: '', code: 0 };
   }
 
   public async readServiceLogs(server: ServerRecord, service: ManagedProtocol | 'fail2ban' = 'openssh'): Promise<string[]> {
@@ -959,7 +1149,7 @@ class NodeExecutor {
     };
     const unit = unitMap[service] || 'ssh';
     const res = await this.run(server, `journalctl -u ${unit} -n 50 --no-pager --output=short-iso 2>/dev/null || tail -n 50 /var/log/auth.log 2>/dev/null || true`);
-    if (res.sandbox || !res.stdout) {
+    if (res.sandbox) {
       const ts = new Date().toISOString();
       return [
         `${ts} ${server.name} ${unit}: Service listener active (mode: ${server.mode})`,
@@ -967,7 +1157,10 @@ class NodeExecutor {
         `${ts} ${server.name} ${unit}: Quota & concurrency watcher synced with control plane`,
       ];
     }
-    return res.stdout.split('\n').filter(Boolean);
+    if (!res.ok) {
+      return res.stderr ? [`Error reading logs: ${res.stderr}`] : [];
+    }
+    return res.stdout ? res.stdout.split('\n').filter(Boolean) : [];
   }
 
   public async unbanIp(server: ServerRecord, ip: string): Promise<ExecResult> {

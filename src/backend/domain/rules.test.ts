@@ -18,6 +18,7 @@ import {
   computeGroupServerDiff,
   computeNetworkMbps,
   evaluateClusterSessionLimits,
+  parseDropbearSessions,
 } from './rules';
 
 test('crypto: versioned v1 AES-256-GCM encrypt/decrypt round-trip & legacy 3-part backward compatibility', () => {
@@ -139,6 +140,8 @@ test('rules: buildBatchUserSyncScript generates single atomic chpasswd script an
   assert.ok(script.includes('useradd -M -s /usr/sbin/nologin -G nexus-vpn vpn_alpha'));
   assert.ok(script.includes('usermod -L vpn_beta'));
   assert.ok(script.includes('| chpasswd'));
+  assert.ok(script.includes('iptables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN'));
+  assert.ok(script.includes('ip6tables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN'));
 
   // Injection attempt in username must throw
   assert.throws(() =>
@@ -170,7 +173,40 @@ test('rules: computeGroupServerDiff, computeNetworkMbps, and buildBase64Subscrip
 
   const feedB64 = buildBase64SubscriptionFeed('alice', 'p@ss#1', [
     { name: 'DE Edge', ip: '203.0.113.10', sshPort: 22 },
+    { name: 'IPv6 Edge', ip: '2001:db8::1', sshPort: 22 },
+    { name: 'Already Bracketed', ip: '[2001:db8::2]', sshPort: 443 },
   ]);
   const decoded = Buffer.from(feedB64, 'base64').toString('utf8');
-  assert.equal(decoded, 'ssh://alice:p%40ss%231@203.0.113.10:22#DE%20Edge');
+  assert.equal(
+    decoded,
+    [
+      'ssh://alice:p%40ss%231@203.0.113.10:22#DE%20Edge',
+      'ssh://alice:p%40ss%231@[2001:db8::1]:22#IPv6%20Edge',
+      'ssh://alice:p%40ss%231@[2001:db8::2]:443#Already%20Bracketed',
+    ].join('\n')
+  );
+});
+
+test('rules: parseDropbearSessions correlates live password/pubkey IPv4/IPv6 sessions and filters master/dead/root', () => {
+  const psOutput = [
+    '  100     1 dropbear',
+    ' 1001   100 dropbear',
+    ' 1002   100 dropbear',
+    ' 1003   100 dropbear',
+    ' 1004   100 sshd',
+  ].join('\n');
+
+  const authLogOutput = [
+    "May 01 10:00:00 node dropbear[1001]: Password auth succeeded for 'vpn_alice' from 198.51.100.25:51234",
+    "May 01 10:01:00 node dropbear[1002]: Pubkey auth succeeded for 'vpn_bob' from [2001:db8::42]:44110",
+    "May 01 10:02:00 node dropbear[1003]: Password auth succeeded for 'root' from 203.0.113.9:33001",
+    "May 01 10:03:00 node dropbear[9999]: Password auth succeeded for 'vpn_dead' from 203.0.113.77:22001",
+    "May 01 10:04:00 node dropbear[100]: Password auth succeeded for 'vpn_master' from 203.0.113.88:22002",
+  ].join('\n');
+
+  const sessions = parseDropbearSessions(psOutput, authLogOutput);
+  assert.deepEqual(sessions, [
+    { pid: 1001, username: 'vpn_alice', clientIp: '198.51.100.25', protocol: 'dropbear' },
+    { pid: 1002, username: 'vpn_bob', clientIp: '2001:db8::42', protocol: 'dropbear' },
+  ]);
 });

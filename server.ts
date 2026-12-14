@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
+import { getConfig } from './src/backend/config';
 import { getDb } from './src/backend/db';
 import authRoutes from './src/backend/routes/auth';
 import userRoutes from './src/backend/routes/users';
@@ -13,19 +13,40 @@ import { startScheduler, stopScheduler } from './src/backend/services/Scheduler'
 import { nodeExecutor } from './src/backend/services/NodeExecutor';
 
 async function startServer() {
+  const config = getConfig();
   getDb();
 
   const app = express();
-  const PORT = Number(process.env.PORT) || 3000;
 
-  app.set('trust proxy', 1);
+  app.set('trust proxy', config.trustProxy);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '5mb' }));
 
-  // Basic hardening headers compatible with embedded previews
-  app.use((_req, res, next) => {
+  const productionCsp = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+
+  // Security response headers
+  app.use((req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (config.isProduction) {
+      res.setHeader('Content-Security-Policy', productionCsp);
+    }
+    if (req.secure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
@@ -57,7 +78,8 @@ async function startServer() {
   });
 
   // Vite dev middleware or production static build
-  if (process.env.NODE_ENV !== 'production') {
+  if (!config.isProduction) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -73,8 +95,8 @@ async function startServer() {
 
   startScheduler();
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Nexus Connect server running on http://0.0.0.0:${PORT}`);
+  const server = app.listen(config.port, config.host, () => {
+    console.log(`NextShield SSH server running on http://${config.host}:${config.port}`);
   });
 
   const shutdown = () => {

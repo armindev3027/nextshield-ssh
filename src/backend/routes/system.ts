@@ -1,7 +1,7 @@
 import { Router } from 'express';
-import { addSystemLog, getAllSettings, getDb } from '../db';
+import { addSystemLog, getAllSettings, getDb, runInTransaction } from '../db';
 import { isVaultSecretConfigured } from '../crypto';
-import { isValidIpAddress, sanitizeText } from '../validators';
+import { isDisallowedRemoteHost, isValidHost, isValidIpAddress, isValidLinuxUsername, sanitizeText } from '../validators';
 import { requireAdmin } from '../middleware/auth';
 import { nodeExecutor, ServerRecord } from '../services/NodeExecutor';
 
@@ -99,7 +99,7 @@ router.delete('/logs', requireAdmin, (_req, res) => {
 router.get('/settings', requireAdmin, (_req, res) => {
   const raw = getAllSettings();
   res.json({
-    panelName: raw.panelName || 'Nexus Connect',
+    panelName: raw.panelName || 'NextShield SSH',
     panelSubtitle: raw.panelSubtitle || 'Ubuntu SSH Tunnel & Node Control Plane',
     panelNameFa: raw.panelNameFa || 'نکسوس کانکت',
     panelSubtitleFa: raw.panelSubtitleFa || 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
@@ -308,120 +308,146 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
     return;
   }
 
+  for (const s of backup.servers) {
+    if (!s || typeof s !== 'object') {
+      res.status(400).json({ error: 'Invalid server entry in backup payload.' });
+      return;
+    }
+    const cleanIp = sanitizeText(s.ip, 253);
+    const isLocal = s.mode === 'local';
+    if (!isValidHost(cleanIp) || (!isLocal && isDisallowedRemoteHost(cleanIp))) {
+      res.status(400).json({ error: `Invalid or disallowed server host in backup: ${cleanIp || '(empty)'}` });
+      return;
+    }
+  }
+
+  for (const u of backup.users) {
+    if (!u || typeof u !== 'object') {
+      res.status(400).json({ error: 'Invalid user entry in backup payload.' });
+      return;
+    }
+    const cleanUsername = sanitizeText(u.username, 32);
+    if (!isValidLinuxUsername(cleanUsername)) {
+      res.status(400).json({ error: `Invalid username in backup: ${cleanUsername || '(empty)'}` });
+      return;
+    }
+  }
+
   const db = getDb();
   try {
-    db.exec('BEGIN IMMEDIATE');
-    db.exec('DELETE FROM sessions; DELETE FROM users; DELETE FROM groups; DELETE FROM servers; DELETE FROM announcements;');
+    runInTransaction(() => {
+      db.exec('DELETE FROM node_sync_queue; DELETE FROM banned_ips; DELETE FROM sessions; DELETE FROM users; DELETE FROM groups; DELETE FROM servers; DELETE FROM announcements;');
+      if (req.auth?.tokenHash) {
+        db.prepare('DELETE FROM auth_sessions WHERE token != ?').run(req.auth.tokenHash);
+      } else {
+        db.exec('DELETE FROM auth_sessions;');
+      }
 
-    const insSrv = db.prepare(`
-      INSERT INTO servers (
-        id, name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
-        enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
-        ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
-        custom_config, status, services_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const s of backup.servers) {
-      insSrv.run(
-        Number(s.id),
-        sanitizeText(s.name, 80),
-        sanitizeText(s.ip, 253),
-        sanitizeText(s.location || 'Primary', 40),
-        s.mode === 'local' ? 'local' : 'remote',
-        Number(s.ssh_port || 22),
-        Number(s.dropbear_port || 443),
-        Number(s.ws_port || 80),
-        Number(s.stunnel_port || 444),
-        Number(s.udpgw_port || 7300),
-        s.enable_dropbear ? 1 : 0,
-        s.enable_ws ? 1 : 0,
-        s.enable_stunnel ? 1 : 0,
-        s.enable_udpgw ? 1 : 0,
-        sanitizeText(s.ssh_username || 'root', 32),
-        s.auth_type || 'local',
-        String(s.encrypted_secret || ''),
-        sanitizeText(s.host_fingerprint || '', 120),
-        sanitizeText(s.os_info || '', 100),
-        Number(s.latency_ms || 0),
-        sanitizeText(s.custom_config || '', 2000),
-        s.status || 'online',
-        typeof s.services_status === 'string' ? s.services_status : '{}',
-        s.created_at || new Date().toISOString()
-      );
-    }
-
-    const insGrp = db.prepare('INSERT INTO groups (id, name, description, server_ids, created_at) VALUES (?, ?, ?, ?, ?)');
-    for (const g of backup.groups) {
-      insGrp.run(
-        Number(g.id),
-        sanitizeText(g.name, 80),
-        sanitizeText(g.description || '', 200),
-        typeof g.server_ids === 'string' ? g.server_ids : JSON.stringify(g.server_ids || []),
-        g.created_at || new Date().toISOString()
-      );
-    }
-
-    const insUser = db.prepare(`
-      INSERT INTO users (
-        id, username, name, password_hash, encrypted_tunnel_password, group_id,
-        quota_bytes, used_bytes, expiry_mode, expiry_days, expires_at, first_connected_at,
-        max_connections, enable_udpgw, status, note, sub_token, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    for (const u of backup.users) {
-      insUser.run(
-        Number(u.id),
-        sanitizeText(u.username, 32),
-        sanitizeText(u.name, 80),
-        String(u.password_hash || ''),
-        String(u.encrypted_tunnel_password || ''),
-        u.group_id ? Number(u.group_id) : null,
-        Number(u.quota_bytes || 0),
-        Number(u.used_bytes || 0),
-        u.expiry_mode === 'first_connect' ? 'first_connect' : 'fixed',
-        Number(u.expiry_days || 30),
-        u.expires_at || null,
-        u.first_connected_at || null,
-        Number(u.max_connections || 2),
-        u.enable_udpgw ? 1 : 0,
-        u.status || 'active',
-        sanitizeText(u.note || '', 200),
-        String(u.sub_token || ''),
-        u.created_at || new Date().toISOString()
-      );
-    }
-
-    if (Array.isArray(backup.announcements)) {
-      const insAnn = db.prepare('INSERT INTO announcements (title, message, type, group_id, created_at) VALUES (?, ?, ?, ?, ?)');
-      for (const a of backup.announcements) {
-        insAnn.run(
-          sanitizeText(a.title, 120),
-          sanitizeText(a.message, 600),
-          a.type || 'info',
-          String(a.group_id || 'all'),
-          a.created_at || new Date().toISOString()
+      const insSrv = db.prepare(`
+        INSERT INTO servers (
+          id, name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
+          enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
+          ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
+          custom_config, status, services_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of backup.servers) {
+        insSrv.run(
+          Number(s.id),
+          sanitizeText(s.name, 80),
+          sanitizeText(s.ip, 253),
+          sanitizeText(s.location || 'Primary', 40),
+          s.mode === 'local' ? 'local' : 'remote',
+          Number(s.ssh_port || 22),
+          Number(s.dropbear_port || 443),
+          Number(s.ws_port || 80),
+          Number(s.stunnel_port || 444),
+          Number(s.udpgw_port || 7300),
+          s.enable_dropbear ? 1 : 0,
+          s.enable_ws ? 1 : 0,
+          s.enable_stunnel ? 1 : 0,
+          s.enable_udpgw ? 1 : 0,
+          sanitizeText(s.ssh_username || 'root', 32),
+          s.auth_type || 'local',
+          String(s.encrypted_secret || ''),
+          sanitizeText(s.host_fingerprint || '', 120),
+          sanitizeText(s.os_info || '', 100),
+          Number(s.latency_ms || 0),
+          sanitizeText(s.custom_config || '', 2000),
+          s.status || 'online',
+          typeof s.services_status === 'string' ? s.services_status : '{}',
+          s.created_at || new Date().toISOString()
         );
       }
-    }
 
-    if (Array.isArray(backup.settings)) {
-      const upsertSet = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
-      for (const st of backup.settings) {
-        if (typeof st.key === 'string' && typeof st.value === 'string') {
-          upsertSet.run(sanitizeText(st.key, 64), sanitizeText(st.value, 500));
+      const insGrp = db.prepare('INSERT INTO groups (id, name, description, server_ids, created_at) VALUES (?, ?, ?, ?, ?)');
+      for (const g of backup.groups) {
+        insGrp.run(
+          Number(g.id),
+          sanitizeText(g.name, 80),
+          sanitizeText(g.description || '', 200),
+          typeof g.server_ids === 'string' ? g.server_ids : JSON.stringify(g.server_ids || []),
+          g.created_at || new Date().toISOString()
+        );
+      }
+
+      const insUser = db.prepare(`
+        INSERT INTO users (
+          id, username, name, password_hash, encrypted_tunnel_password, group_id,
+          quota_bytes, used_bytes, expiry_mode, expiry_days, expires_at, first_connected_at,
+          max_connections, enable_udpgw, status, note, sub_token, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const u of backup.users) {
+        insUser.run(
+          Number(u.id),
+          sanitizeText(u.username, 32),
+          sanitizeText(u.name, 80),
+          String(u.password_hash || ''),
+          String(u.encrypted_tunnel_password || ''),
+          u.group_id ? Number(u.group_id) : null,
+          Number(u.quota_bytes || 0),
+          Number(u.used_bytes || 0),
+          u.expiry_mode === 'first_connect' ? 'first_connect' : 'fixed',
+          Number(u.expiry_days || 30),
+          u.expires_at || null,
+          u.first_connected_at || null,
+          Number(u.max_connections || 2),
+          u.enable_udpgw ? 1 : 0,
+          u.status || 'active',
+          sanitizeText(u.note || '', 200),
+          String(u.sub_token || ''),
+          u.created_at || new Date().toISOString()
+        );
+      }
+
+      if (Array.isArray(backup.announcements)) {
+        const insAnn = db.prepare('INSERT INTO announcements (title, message, type, group_id, created_at) VALUES (?, ?, ?, ?, ?)');
+        for (const a of backup.announcements) {
+          insAnn.run(
+            sanitizeText(a.title, 120),
+            sanitizeText(a.message, 600),
+            a.type || 'info',
+            String(a.group_id || 'all'),
+            a.created_at || new Date().toISOString()
+          );
         }
       }
-    }
 
-    db.exec('COMMIT');
+      if (Array.isArray(backup.settings)) {
+        const upsertSet = db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+        for (const st of backup.settings) {
+          if (typeof st.key === 'string' && typeof st.value === 'string') {
+            upsertSet.run(sanitizeText(st.key, 64), sanitizeText(st.value, 500));
+          }
+        }
+      }
+    });
+
+    nodeExecutor.disposeAll();
     addSystemLog('warn', 'backup', `Restored backup (${backup.servers.length} nodes, ${backup.users.length} users).`);
     res.json({ success: true, restored: { servers: backup.servers.length, users: backup.users.length, groups: backup.groups.length } });
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
     console.error('[Backup Restore]', err);
     res.status(500).json({ error: 'Failed to restore backup.' });
   }

@@ -1,11 +1,11 @@
 import { Router } from 'express';
-import { addSystemLog, getAllSettings, getDb } from '../db';
+import { addSystemLog, getAllSettings, getDb, runInTransaction } from '../db';
 import {
-  decryptSecret,
   encryptSecret,
   generateSafePassword,
   generateSecureToken,
-  hashPassword,
+  hashPasswordAsync,
+  tryDecryptSecret,
 } from '../crypto';
 import {
   isValidIsoDate,
@@ -45,13 +45,39 @@ function computeEffectiveStatus(row: any): 'active' | 'disabled' | 'expired' | '
   return computeEffectiveUserStatus(row);
 }
 
+function safeDecrypt(payload: string): string {
+  const res = tryDecryptSecret(payload);
+  return res.ok ? res.value : '';
+}
+
+function resolveValidGroupId(rawGroupId: unknown): { ok: true; groupId: number | null } | { ok: false } {
+  if (rawGroupId === undefined || rawGroupId === null || rawGroupId === '') {
+    return { ok: true, groupId: null };
+  }
+  const num = Number(rawGroupId);
+  if (!Number.isInteger(num) || num <= 0) {
+    return { ok: false };
+  }
+  const exists = getDb().prepare('SELECT id FROM groups WHERE id = ?').get(num);
+  if (!exists) {
+    return { ok: false };
+  }
+  return { ok: true, groupId: num };
+}
+
+function revokeClientAuthSessions(userId: number): void {
+  const db = getDb();
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+  db.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND subject_id = ?").run(userId);
+}
+
 function serializeUser(row: any, sessionCounts: Map<number, number>) {
   return {
     id: row.id,
     username: row.username,
     name: row.name,
     role: 'client' as const,
-    tunnelPassword: decryptSecret(row.encrypted_tunnel_password),
+    tunnelPassword: safeDecrypt(row.encrypted_tunnel_password),
     groupId: row.group_id,
     quotaBytes: row.quota_bytes,
     usedBytes: row.used_bytes,
@@ -87,8 +113,8 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
 
   const effectiveStatus = computeEffectiveStatus(user);
   const isActive = effectiveStatus === 'active';
-  const servers = getServersForGroup(user.group_id);
-  const tunnelPassword = isActive ? decryptSecret(user.encrypted_tunnel_password) : '';
+  const servers = isActive ? getServersForGroup(user.group_id) : [];
+  const tunnelPassword = isActive ? safeDecrypt(user.encrypted_tunnel_password) : '';
 
   const expireUnix = user.expires_at ? Math.floor(new Date(user.expires_at).getTime() / 1000) : 0;
   res.setHeader(
@@ -127,7 +153,7 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
 
   res.json({
     branding: {
-      panelName: settings.panelName || 'Nexus Connect',
+      panelName: settings.panelName || 'NextShield SSH',
       panelSubtitle: settings.panelSubtitle || 'Ubuntu SSH Tunnel & Node Control Plane',
       panelNameFa: settings.panelNameFa || 'نکسوس کانکت',
       panelSubtitleFa: settings.panelSubtitleFa || 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
@@ -135,7 +161,7 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
     username: user.username,
     name: user.name,
     status: effectiveStatus,
-    tunnelPassword: isActive ? tunnelPassword : null,
+    tunnelPassword: isActive ? tunnelPassword : '',
     quotaBytes: user.quota_bytes,
     usedBytes: user.used_bytes,
     expiryMode: user.expiry_mode,
@@ -151,22 +177,22 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
       type: a.type,
       createdAt: a.created_at,
     })),
-    nodes: servers.map(s => ({
-      id: s.id,
-      name: s.name,
-      location: s.location,
-      host: s.ip,
-      status: (s as any).status || 'online',
-      latencyMs: Number((s as any).latency_ms || 0),
-      sshPort: s.ssh_port,
-      dropbearPort: s.enable_dropbear ? s.dropbear_port : null,
-      wsPort: s.enable_ws ? s.ws_port : null,
-      stunnelPort: s.enable_stunnel ? s.stunnel_port : null,
-      udpgwPort: user.enable_udpgw && s.enable_udpgw ? s.udpgw_port : null,
-      sshUri: isActive
-        ? `ssh://${encodeURIComponent(user.username)}:${encodeURIComponent(tunnelPassword)}@${s.ip}:${s.ssh_port}#${encodeURIComponent(s.name)}`
-        : null,
-    })),
+    nodes: isActive
+      ? servers.map(s => ({
+          id: s.id,
+          name: s.name,
+          location: s.location,
+          host: s.ip,
+          status: (s as any).status || 'online',
+          latencyMs: Number((s as any).latency_ms || 0),
+          sshPort: s.ssh_port,
+          dropbearPort: s.enable_dropbear ? s.dropbear_port : null,
+          wsPort: s.enable_ws ? s.ws_port : null,
+          stunnelPort: s.enable_stunnel ? s.stunnel_port : null,
+          udpgwPort: user.enable_udpgw && s.enable_udpgw ? s.udpgw_port : null,
+          sshUri: `ssh://${encodeURIComponent(user.username)}:${encodeURIComponent(tunnelPassword)}@${s.ip}:${s.ssh_port}#${encodeURIComponent(s.name)}`,
+        }))
+      : [],
   });
 });
 
@@ -226,12 +252,18 @@ router.post('/', requireAdmin, async (req, res) => {
   const expiresAt = mode === 'fixed'
     ? new Date(Date.now() + parsedDays * 24 * 60 * 60 * 1000).toISOString()
     : null;
-  const parsedGroupId = groupId ? Number(groupId) : null;
+  const groupCheck = resolveValidGroupId(groupId);
+  if (!groupCheck.ok) {
+    res.status(400).json({ error: 'Selected node group does not exist.' });
+    return;
+  }
+  const parsedGroupId = groupCheck.groupId;
 
   try {
     const db = getDb();
     const now = new Date().toISOString();
     const subToken = generateSecureToken(16);
+    const passwordHash = await hashPasswordAsync(cleanPassword);
 
     const insert = db.prepare(`
       INSERT INTO users (
@@ -244,7 +276,7 @@ router.post('/', requireAdmin, async (req, res) => {
     const result = insert.run(
       cleanUsername,
       cleanName,
-      hashPassword(cleanPassword),
+      passwordHash,
       encryptSecret(cleanPassword),
       parsedGroupId,
       quotaBytes,
@@ -319,7 +351,12 @@ router.post('/bulk', requireAdmin, async (req, res) => {
   const expiresAt = mode === 'fixed'
     ? new Date(Date.now() + parsedDays * 24 * 60 * 60 * 1000).toISOString()
     : null;
-  const parsedGroupId = groupId ? Number(groupId) : null;
+  const groupCheck = resolveValidGroupId(groupId);
+  if (!groupCheck.ok) {
+    res.status(400).json({ error: 'Selected node group does not exist.' });
+    return;
+  }
+  const parsedGroupId = groupCheck.groupId;
 
   const db = getDb();
   const servers = getServersForGroup(parsedGroupId);
@@ -328,26 +365,46 @@ router.post('/bulk', requireAdmin, async (req, res) => {
   const now = new Date().toISOString();
   const baseStamp = Math.floor(Date.now() / 1000) % 10000;
 
+  const preparedUsers: Array<{
+    uname: string;
+    displayName: string;
+    pass: string;
+    passwordHash: string;
+    encryptedPass: string;
+    subToken: string;
+  }> = [];
+
   for (let i = 1; i <= safeCount; i++) {
     const uname = `${cleanPrefix}_${baseStamp}_${i}`;
     if (!isValidLinuxUsername(uname)) continue;
     const pass = generateSafePassword(10);
-    const subToken = generateSecureToken(16);
+    preparedUsers.push({
+      uname,
+      displayName: `${cleanPrefix.toUpperCase()} #${i}`,
+      pass,
+      passwordHash: await hashPasswordAsync(pass),
+      encryptedPass: encryptSecret(pass),
+      subToken: generateSecureToken(16),
+    });
+  }
 
-    try {
-      const result = db
-        .prepare(`
-          INSERT INTO users (
-            username, name, password_hash, encrypted_tunnel_password, group_id,
-            quota_bytes, used_bytes, expiry_mode, expiry_days, expires_at,
-            max_connections, enable_udpgw, status, note, sub_token, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-        `)
-        .run(
-          uname,
-          `${cleanPrefix.toUpperCase()} #${i}`,
-          hashPassword(pass),
-          encryptSecret(pass),
+  runInTransaction(() => {
+    const insertStmt = db.prepare(`
+      INSERT INTO users (
+        username, name, password_hash, encrypted_tunnel_password, group_id,
+        quota_bytes, used_bytes, expiry_mode, expiry_days, expires_at,
+        max_connections, enable_udpgw, status, note, sub_token, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+    `);
+    const selectStmt = db.prepare('SELECT * FROM users WHERE id = ?');
+
+    for (const item of preparedUsers) {
+      try {
+        const result = insertStmt.run(
+          item.uname,
+          item.displayName,
+          item.passwordHash,
+          item.encryptedPass,
           parsedGroupId,
           quotaBytes,
           mode,
@@ -356,29 +413,30 @@ router.post('/bulk', requireAdmin, async (req, res) => {
           parsedMaxConn,
           enableUdpGw ? 1 : 0,
           'Bulk generated',
-          subToken,
+          item.subToken,
           now
         );
 
-      const userId = Number(result.lastInsertRowid);
-      batchToSync.push({
-        userId,
-        spec: {
-          username: uname,
-          password: pass,
-          expiresAt,
-          maxConnections: parsedMaxConn,
-          quotaBytes,
-          locked: false,
-        },
-      });
+        const userId = Number(result.lastInsertRowid);
+        batchToSync.push({
+          userId,
+          spec: {
+            username: item.uname,
+            password: item.pass,
+            expiresAt,
+            maxConnections: parsedMaxConn,
+            quotaBytes,
+            locked: false,
+          },
+        });
 
-      const row = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-      created.push(serializeUser(row, new Map()));
-    } catch {
-      // Skip collisions silently
+        const row = selectStmt.get(userId);
+        created.push(serializeUser(row, new Map()));
+      } catch {
+        // Skip collisions silently
+      }
     }
-  }
+  });
 
   // Push all newly created accounts to target nodes in a single batched SSH sync per node
   const syncResult = await executeBatchUserSyncAcrossServers(servers, batchToSync);
@@ -436,92 +494,103 @@ router.post('/bulk-action', requireAdmin, async (req, res) => {
   };
 
   const addDays = Math.max(1, Math.min(365, Math.floor(Number(days) || 30)));
-  const targetGroupId = groupId ? Number(groupId) : null;
+  let targetGroupId: number | null = null;
+  if (action === 'change_group') {
+    const groupCheck = resolveValidGroupId(groupId);
+    if (!groupCheck.ok) {
+      res.status(400).json({ error: 'Selected node group does not exist.' });
+      return;
+    }
+    targetGroupId = groupCheck.groupId;
+  }
 
-  for (const u of users) {
-    const oldServers = getServersForGroup(u.group_id);
-    const pass = decryptSecret(u.encrypted_tunnel_password);
+  runInTransaction(() => {
+    for (const u of users) {
+      const oldServers = getServersForGroup(u.group_id);
+      const pass = safeDecrypt(u.encrypted_tunnel_password);
 
-    if (action === 'delete') {
-      for (const s of oldServers) pushDelete(s.id, u.id, u.username);
-      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
-      db.prepare('DELETE FROM auth_sessions WHERE role = ? AND subject_id = ?').run('client', u.id);
-      db.prepare('DELETE FROM users WHERE id = ?').run(u.id);
-    } else if (action === 'lock' || action === 'unlock') {
-      const nextStatus = action === 'lock' ? 'disabled' : 'active';
-      db.prepare('UPDATE users SET status = ? WHERE id = ?').run(nextStatus, u.id);
-      if (action === 'lock') db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
-      if (pass) {
-        for (const s of oldServers) {
-          pushSync(s.id, u.id, {
-            username: u.username,
-            password: pass,
-            expiresAt: u.expires_at,
-            maxConnections: u.max_connections,
-            quotaBytes: u.quota_bytes,
-            locked: nextStatus !== 'active',
-          });
+      if (action === 'delete') {
+        for (const s of oldServers) pushDelete(s.id, u.id, u.username);
+        revokeClientAuthSessions(u.id);
+        db.prepare('DELETE FROM users WHERE id = ?').run(u.id);
+      } else if (action === 'lock' || action === 'unlock') {
+        const nextStatus = action === 'lock' ? 'disabled' : 'active';
+        db.prepare('UPDATE users SET status = ? WHERE id = ?').run(nextStatus, u.id);
+        if (action === 'lock') {
+          revokeClientAuthSessions(u.id);
         }
-      }
-    } else if (action === 'reset_usage') {
-      db.prepare(
-        "UPDATE users SET used_bytes = 0, status = CASE WHEN status = 'quota_exceeded' THEN 'active' ELSE status END WHERE id = ?"
-      ).run(u.id);
-      if (pass) {
-        const nextLocked = u.status === 'disabled' || u.status === 'expired';
-        for (const s of oldServers) {
-          pushSync(s.id, u.id, {
-            username: u.username,
-            password: pass,
-            expiresAt: u.expires_at,
-            maxConnections: u.max_connections,
-            quotaBytes: u.quota_bytes,
-            locked: nextLocked,
-          });
+        if (pass) {
+          for (const s of oldServers) {
+            pushSync(s.id, u.id, {
+              username: u.username,
+              password: pass,
+              expiresAt: u.expires_at,
+              maxConnections: u.max_connections,
+              quotaBytes: u.quota_bytes,
+              locked: nextStatus !== 'active',
+            });
+          }
         }
-      }
-    } else if (action === 'extend') {
-      const baseTime =
-        u.expires_at && new Date(u.expires_at).getTime() > Date.now()
-          ? new Date(u.expires_at).getTime()
-          : Date.now();
-      const nextExpires = new Date(baseTime + addDays * 24 * 60 * 60 * 1000).toISOString();
-      db.prepare(
-        "UPDATE users SET expires_at = ?, expiry_mode = 'fixed', status = CASE WHEN status = 'expired' THEN 'active' ELSE status END WHERE id = ?"
-      ).run(nextExpires, u.id);
-      if (pass) {
-        for (const s of oldServers) {
-          pushSync(s.id, u.id, {
-            username: u.username,
-            password: pass,
-            expiresAt: nextExpires,
-            maxConnections: u.max_connections,
-            quotaBytes: u.quota_bytes,
-            locked: u.status === 'disabled',
-          });
+      } else if (action === 'reset_usage') {
+        db.prepare(
+          "UPDATE users SET used_bytes = 0, status = CASE WHEN status = 'quota_exceeded' THEN 'active' ELSE status END WHERE id = ?"
+        ).run(u.id);
+        if (pass) {
+          const nextLocked = u.status === 'disabled' || u.status === 'expired';
+          for (const s of oldServers) {
+            pushSync(s.id, u.id, {
+              username: u.username,
+              password: pass,
+              expiresAt: u.expires_at,
+              maxConnections: u.max_connections,
+              quotaBytes: u.quota_bytes,
+              locked: nextLocked,
+            });
+          }
         }
-      }
-    } else if (action === 'change_group') {
-      db.prepare('UPDATE users SET group_id = ? WHERE id = ?').run(targetGroupId, u.id);
-      const newServers = getServersForGroup(targetGroupId);
-      const newIds = new Set(newServers.map(s => s.id));
-      for (const s of oldServers) {
-        if (!newIds.has(s.id)) pushDelete(s.id, u.id, u.username);
-      }
-      if (pass) {
-        for (const s of newServers) {
-          pushSync(s.id, u.id, {
-            username: u.username,
-            password: pass,
-            expiresAt: u.expires_at,
-            maxConnections: u.max_connections,
-            quotaBytes: u.quota_bytes,
-            locked: u.status !== 'active',
-          });
+      } else if (action === 'extend') {
+        const baseTime =
+          u.expires_at && new Date(u.expires_at).getTime() > Date.now()
+            ? new Date(u.expires_at).getTime()
+            : Date.now();
+        const nextExpires = new Date(baseTime + addDays * 24 * 60 * 60 * 1000).toISOString();
+        db.prepare(
+          "UPDATE users SET expires_at = ?, expiry_mode = 'fixed', status = CASE WHEN status = 'expired' THEN 'active' ELSE status END WHERE id = ?"
+        ).run(nextExpires, u.id);
+        if (pass) {
+          for (const s of oldServers) {
+            pushSync(s.id, u.id, {
+              username: u.username,
+              password: pass,
+              expiresAt: nextExpires,
+              maxConnections: u.max_connections,
+              quotaBytes: u.quota_bytes,
+              locked: u.status === 'disabled',
+            });
+          }
+        }
+      } else if (action === 'change_group') {
+        db.prepare('UPDATE users SET group_id = ? WHERE id = ?').run(targetGroupId, u.id);
+        const newServers = getServersForGroup(targetGroupId);
+        const newIds = new Set(newServers.map(s => s.id));
+        for (const s of oldServers) {
+          if (!newIds.has(s.id)) pushDelete(s.id, u.id, u.username);
+        }
+        if (pass) {
+          for (const s of newServers) {
+            pushSync(s.id, u.id, {
+              username: u.username,
+              password: pass,
+              expiresAt: u.expires_at,
+              maxConnections: u.max_connections,
+              quotaBytes: u.quota_bytes,
+              locked: u.status !== 'active',
+            });
+          }
         }
       }
     }
-  }
+  });
 
   // Execute batched syncs per server
   for (const [srvId, batch] of syncByServer.entries()) {
@@ -577,7 +646,7 @@ router.put('/:id', requireAdmin, async (req, res) => {
   } = req.body || {};
 
   const nextName = name !== undefined ? sanitizeText(name, 80) : existing.name;
-  let nextPassword = decryptSecret(existing.encrypted_tunnel_password);
+  let nextPassword = safeDecrypt(existing.encrypted_tunnel_password);
   let nextPasswordHash = existing.password_hash;
   let nextEncryptedPass = existing.encrypted_tunnel_password;
 
@@ -587,11 +656,19 @@ router.put('/:id', requireAdmin, async (req, res) => {
       return;
     }
     nextPassword = password.trim();
-    nextPasswordHash = hashPassword(nextPassword);
+    nextPasswordHash = await hashPasswordAsync(nextPassword);
     nextEncryptedPass = encryptSecret(nextPassword);
   }
 
-  const nextGroupId = groupId !== undefined ? (groupId ? Number(groupId) : null) : existing.group_id;
+  let nextGroupId: number | null = existing.group_id;
+  if (groupId !== undefined) {
+    const groupCheck = resolveValidGroupId(groupId);
+    if (!groupCheck.ok) {
+      res.status(400).json({ error: 'Selected node group does not exist.' });
+      return;
+    }
+    nextGroupId = groupCheck.groupId;
+  }
   const nextQuotaBytes =
     quotaGb !== undefined ? Math.round(Math.max(0, Number(quotaGb) || 0) * 1024 * 1024 * 1024) : existing.quota_bytes;
   const nextExpiryMode =
@@ -619,27 +696,33 @@ router.put('/:id', requireAdmin, async (req, res) => {
     status === 'active' || status === 'disabled' ? status : existing.status;
   const nextNote = note !== undefined ? sanitizeText(note, 200) : existing.note;
 
-  db.prepare(`
-    UPDATE users
-    SET name = ?, password_hash = ?, encrypted_tunnel_password = ?, group_id = ?,
-        quota_bytes = ?, expiry_mode = ?, expiry_days = ?, expires_at = ?,
-        max_connections = ?, enable_udpgw = ?, status = ?, note = ?
-    WHERE id = ?
-  `).run(
-    nextName,
-    nextPasswordHash,
-    nextEncryptedPass,
-    nextGroupId,
-    nextQuotaBytes,
-    nextExpiryMode,
-    nextExpiryDays,
-    nextExpiresAt,
-    nextMaxConn,
-    nextUdp,
-    nextStatus,
-    nextNote,
-    userId
-  );
+  runInTransaction(() => {
+    db.prepare(`
+      UPDATE users
+      SET name = ?, password_hash = ?, encrypted_tunnel_password = ?, group_id = ?,
+          quota_bytes = ?, expiry_mode = ?, expiry_days = ?, expires_at = ?,
+          max_connections = ?, enable_udpgw = ?, status = ?, note = ?
+      WHERE id = ?
+    `).run(
+      nextName,
+      nextPasswordHash,
+      nextEncryptedPass,
+      nextGroupId,
+      nextQuotaBytes,
+      nextExpiryMode,
+      nextExpiryDays,
+      nextExpiresAt,
+      nextMaxConn,
+      nextUdp,
+      nextStatus,
+      nextNote,
+      userId
+    );
+
+    if (nextStatus === 'disabled') {
+      revokeClientAuthSessions(userId);
+    }
+  });
 
   // If group changed, remove user from servers that are no longer assigned
   const oldServers = getServersForGroup(existing.group_id);
@@ -677,7 +760,12 @@ router.post('/:id/toggle', requireAdmin, async (req, res) => {
   }
 
   const nextStatus = user.status === 'disabled' ? 'active' : 'disabled';
-  db.prepare('UPDATE users SET status = ? WHERE id = ?').run(nextStatus, userId);
+  runInTransaction(() => {
+    db.prepare('UPDATE users SET status = ? WHERE id = ?').run(nextStatus, userId);
+    if (nextStatus === 'disabled') {
+      revokeClientAuthSessions(userId);
+    }
+  });
 
   const servers = getServersForGroup(user.group_id);
   await executeUserSyncAcrossServers(
@@ -685,10 +773,6 @@ router.post('/:id/toggle', requireAdmin, async (req, res) => {
     nextStatus === 'disabled' ? 'lock_user' : 'unlock_user',
     { userId, username: user.username }
   );
-
-  if (nextStatus === 'disabled') {
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  }
 
   addSystemLog('info', 'users', `User '${user.username}' ${nextStatus === 'disabled' ? 'locked' : 'unlocked'}.`);
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
@@ -737,7 +821,7 @@ router.post('/:id/extend', requireAdmin, async (req, res) => {
   );
 
   const servers = getServersForGroup(user.group_id);
-  const tunnelPass = decryptSecret(user.encrypted_tunnel_password);
+  const tunnelPass = safeDecrypt(user.encrypted_tunnel_password);
   await executeUserSyncAcrossServers(servers, 'sync_user', {
     userId,
     username: user.username,
@@ -784,9 +868,10 @@ router.delete('/:id', requireAdmin, async (req, res) => {
   const servers = getServersForGroup(user.group_id);
   await executeUserSyncAcrossServers(servers, 'delete_user', { userId, username: user.username });
 
-  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  db.prepare('DELETE FROM auth_sessions WHERE role = ? AND subject_id = ?').run('client', userId);
-  db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  runInTransaction(() => {
+    revokeClientAuthSessions(userId);
+    db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  });
 
   addSystemLog('info', 'users', `User '${user.username}' deleted from database and ${servers.length} node(s).`);
   res.json({ success: true });

@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { getConfig } from '../config';
 import { getDb } from '../db';
 import { sha256Hex } from '../crypto';
 
@@ -92,41 +93,41 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
 }
 
 function isRequestHttps(req: Request): boolean {
-  const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  return req.secure || fwdProto === 'https';
+  return Boolean(req.secure);
+}
+
+function buildSessionCookieHeader(req: Request, value: string, maxAgeSeconds: number): string {
+  const config = getConfig();
+  const secure = isRequestHttps(req);
+  let sameSite: 'Lax' | 'Strict' | 'None' = 'Lax';
+  if (config.cookieSameSite === 'none' && secure) {
+    sameSite = 'None';
+  } else if (config.cookieSameSite === 'strict') {
+    sameSite = 'Strict';
+  }
+
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${value}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+    `SameSite=${sameSite}`,
+  ];
+  if (secure) {
+    parts.push('Secure');
+    if (sameSite === 'None') {
+      parts.push('Partitioned');
+    }
+  }
+  return parts.join('; ');
 }
 
 export function setSessionCookie(req: Request, res: Response, rawToken: string): void {
-  const secureContext = isRequestHttps(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${SESSION_TTL_SECONDS}`,
-  ];
-  if (secureContext) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    // On plain HTTP localhost dev, SameSite=Lax works cleanly without requiring HTTPS
-    parts.push('SameSite=Lax');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, encodeURIComponent(rawToken), SESSION_TTL_SECONDS));
 }
 
 export function clearSessionCookie(req: Request, res: Response): void {
-  const secureContext = isRequestHttps(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-  ];
-  if (secureContext) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.setHeader('Set-Cookie', buildSessionCookieHeader(req, '', 0));
 }
 
 function verifySameOriginForCookieMutation(req: Request): boolean {
@@ -136,20 +137,34 @@ function verifySameOriginForCookieMutation(req: Request): boolean {
   }
 
   // Custom request header cannot be forged cross-site without CORS preflight
-  if (req.headers['x-requested-with'] === 'NexusConnect') {
+  const xRequestedWith = String(req.headers['x-requested-with'] || '').trim();
+  if (xRequestedWith === 'NexusConnect' || xRequestedWith === 'NextShield') {
     return true;
   }
 
-  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
-  if (!expectedHost) return false;
+  const config = getConfig();
+  let expectedOrigin = '';
+  if (config.publicUrl) {
+    try {
+      expectedOrigin = new URL(config.publicUrl).origin.toLowerCase();
+    } catch {
+      expectedOrigin = '';
+    }
+  }
+  if (!expectedOrigin) {
+    const host = String((typeof req.get === 'function' ? req.get('host') : req.headers.host) || '').trim();
+    if (!host) return false;
+    try {
+      expectedOrigin = new URL(`${req.protocol || 'http'}://${host}`).origin.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
 
   const origin = String(req.headers.origin || '').trim();
   if (origin) {
     try {
-      return new URL(origin).host.toLowerCase() === expectedHost;
+      return new URL(origin).origin.toLowerCase() === expectedOrigin;
     } catch {
       return false;
     }
@@ -158,7 +173,7 @@ function verifySameOriginForCookieMutation(req: Request): boolean {
   const referer = String(req.headers.referer || '').trim();
   if (referer) {
     try {
-      return new URL(referer).host.toLowerCase() === expectedHost;
+      return new URL(referer).origin.toLowerCase() === expectedOrigin;
     } catch {
       return false;
     }

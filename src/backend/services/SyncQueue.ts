@@ -1,5 +1,5 @@
 import { addSystemLog, getDb } from '../db';
-import { decryptSecret } from '../crypto';
+import { tryDecryptSecret } from '../crypto';
 import { BatchSyncUserSpec } from '../domain/rules';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
 
@@ -16,11 +16,43 @@ export interface SyncUserPayload {
 }
 
 const MAX_NODE_CONCURRENCY = 6;
+export const MAX_SYNC_ATTEMPTS = 20;
+const DEAD_LETTER_RETRY_ISO = '9999-12-31T23:59:59.999Z';
+
+let activeQueuePromise: Promise<{ processed: number; succeeded: number; remaining: number }> | null = null;
+let followUpPromise: Promise<{ processed: number; succeeded: number; remaining: number }> | null = null;
+let followUpForceAll = false;
 
 function computeNextRetryIso(attempts: number): string {
   // Exponential backoff: 1m, 2m, 4m, 8m, capped at 15m
   const minutes = Math.min(15, Math.pow(2, Math.max(0, attempts - 1)));
   return new Date(Date.now() + minutes * 60 * 1000).toISOString();
+}
+
+function markQueueJobFailed(
+  db: ReturnType<typeof getDb>,
+  job: { id: number; attempts: number; username: string; server_id: number; action: string },
+  errorMessage: string
+): void {
+  const nextAttempts = Number(job.attempts || 0) + 1;
+  const capped = nextAttempts >= MAX_SYNC_ATTEMPTS;
+  const nextRetry = capped ? DEAD_LETTER_RETRY_ISO : computeNextRetryIso(nextAttempts);
+  const cleanErr = (errorMessage || 'Sync failed').slice(0, 240);
+
+  db.prepare('UPDATE node_sync_queue SET attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?').run(
+    nextAttempts,
+    cleanErr,
+    nextRetry,
+    job.id
+  );
+
+  if (capped) {
+    addSystemLog(
+      'error',
+      'sync-queue',
+      `Sync job #${job.id} (${job.action} for '${job.username}' on server #${job.server_id}) reached max attempts (${MAX_SYNC_ATTEMPTS}); auto-retry paused until manual retry.`
+    );
+  }
 }
 
 /**
@@ -32,22 +64,49 @@ export function enqueueNodeSync(
   action: SyncAction,
   userId: number | null,
   username: string,
-  lastError: string
+  lastError: string,
+  resetBackoff = false
 ): void {
   try {
     const db = getDb();
     const nowIso = new Date().toISOString();
-    const nextRetry = computeNextRetryIso(1);
+    const cleanErr = lastError.slice(0, 240);
+
+    const existing = db
+      .prepare('SELECT id, action, attempts, next_retry_at FROM node_sync_queue WHERE server_id = ? AND username = ?')
+      .get(serverId, username) as
+      | { id: number; action: string; attempts: number; next_retry_at: string }
+      | undefined;
+
+    if (!existing) {
+      const nextRetry = computeNextRetryIso(1);
+      db.prepare(`
+        INSERT INTO node_sync_queue (server_id, action, user_id, username, attempts, last_error, next_retry_at, created_at)
+        VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+      `).run(serverId, action, userId, username, cleanErr, nextRetry, nowIso);
+      return;
+    }
+
+    const sameAction = existing.action === action;
+    const nextAttempts =
+      resetBackoff || !sameAction ? 1 : Number(existing.attempts || 0) + 1;
+    const candidateRetry =
+      nextAttempts >= MAX_SYNC_ATTEMPTS ? DEAD_LETTER_RETRY_ISO : computeNextRetryIso(nextAttempts);
+
+    let finalNextRetry = candidateRetry;
+    if (sameAction && !resetBackoff) {
+      const existingRetryMs = new Date(existing.next_retry_at).getTime();
+      const candidateRetryMs = new Date(candidateRetry).getTime();
+      if (!Number.isNaN(existingRetryMs) && existingRetryMs > candidateRetryMs) {
+        finalNextRetry = existing.next_retry_at;
+      }
+    }
+
     db.prepare(`
-      INSERT INTO node_sync_queue (server_id, action, user_id, username, attempts, last_error, next_retry_at, created_at)
-      VALUES (?, ?, ?, ?, 1, ?, ?, ?)
-      ON CONFLICT(server_id, username) DO UPDATE SET
-        action = excluded.action,
-        user_id = excluded.user_id,
-        attempts = node_sync_queue.attempts + 1,
-        last_error = excluded.last_error,
-        next_retry_at = excluded.next_retry_at
-    `).run(serverId, action, userId, username, lastError.slice(0, 240), nextRetry, nowIso);
+      UPDATE node_sync_queue
+      SET action = ?, user_id = ?, attempts = ?, last_error = ?, next_retry_at = ?
+      WHERE id = ?
+    `).run(action, userId, nextAttempts, cleanErr, finalNextRetry, existing.id);
   } catch (err) {
     console.error('[SyncQueue Enqueue Error]', err);
   }
@@ -189,21 +248,65 @@ export function enqueuePoolUsersForNewServer(serverId: number): number {
 
 /**
  * Replay due jobs in node_sync_queue with bounded concurrency grouped by node.
- * Batches all 'sync_user' jobs on a node into single atomic SSH round-trips for speed.
+ * Serialized by an in-process mutex so concurrent callers coalesce cleanly.
  */
 export async function processPendingSyncQueue(
   forceAll = false
 ): Promise<{ processed: number; succeeded: number; remaining: number }> {
+  if (activeQueuePromise) {
+    followUpForceAll = followUpForceAll || forceAll;
+    if (!followUpPromise) {
+      followUpPromise = activeQueuePromise.then(
+        () => {
+          const nextForce = followUpForceAll;
+          followUpForceAll = false;
+          followUpPromise = null;
+          return processPendingSyncQueue(nextForce);
+        },
+        () => {
+          const nextForce = followUpForceAll;
+          followUpForceAll = false;
+          followUpPromise = null;
+          return processPendingSyncQueue(nextForce);
+        }
+      );
+    }
+    return followUpPromise;
+  }
+
+  activeQueuePromise = runPendingSyncQueueOnce(forceAll).finally(() => {
+    activeQueuePromise = null;
+  });
+  return activeQueuePromise;
+}
+
+async function runPendingSyncQueueOnce(
+  forceAll: boolean
+): Promise<{ processed: number; succeeded: number; remaining: number }> {
   const db = getDb();
   const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
   const rows = (
     forceAll
       ? db.prepare('SELECT * FROM node_sync_queue ORDER BY id ASC LIMIT 300').all()
-      : db.prepare('SELECT * FROM node_sync_queue WHERE next_retry_at <= ? ORDER BY id ASC LIMIT 300').all(nowIso)
+      : db
+          .prepare('SELECT * FROM node_sync_queue WHERE attempts < ? AND next_retry_at <= ? ORDER BY id ASC LIMIT 300')
+          .all(MAX_SYNC_ATTEMPTS, nowIso)
   ) as any[];
 
   if (rows.length === 0) {
     return { processed: 0, succeeded: 0, remaining: 0 };
+  }
+
+  // Explicit admin retry resets attempts & next_retry_at so capped jobs can replay cleanly
+  if (forceAll) {
+    const resetStmt = db.prepare('UPDATE node_sync_queue SET attempts = 0, next_retry_at = ? WHERE id = ?');
+    for (const r of rows) {
+      resetStmt.run(nowIso, r.id);
+      r.attempts = 0;
+      r.next_retry_at = nowIso;
+    }
   }
 
   const byServer = new Map<number, any[]>();
@@ -223,13 +326,20 @@ export async function processPendingSyncQueue(
       return;
     }
 
+    if (!forceAll && server.cooldown_until) {
+      const cooldownMs = new Date(server.cooldown_until).getTime();
+      if (!Number.isNaN(cooldownMs) && cooldownMs > nowMs) {
+        return; // Respect node circuit-breaker cooldown during automatic queue ticks
+      }
+    }
+
     const syncJobs = jobs.filter(j => j.action === 'sync_user');
     const otherJobs = jobs.filter(j => j.action !== 'sync_user');
 
     // 1. Batch-replay all sync_user jobs on this node in minimal SSH round-trips
     if (syncJobs.length > 0) {
       const validSpecs: BatchSyncUserSpec[] = [];
-      const validJobIds: number[] = [];
+      const validJobs: any[] = [];
 
       for (const job of syncJobs) {
         const user = db.prepare('SELECT * FROM users WHERE username = ?').get(job.username) as any;
@@ -238,20 +348,23 @@ export async function processPendingSyncQueue(
           succeeded += 1;
           continue;
         }
-        const pass = decryptSecret(user.encrypted_tunnel_password);
-        if (!pass) {
-          db.prepare('DELETE FROM node_sync_queue WHERE id = ?').run(job.id);
+        const dec = tryDecryptSecret(user.encrypted_tunnel_password);
+        if (!dec.ok || !dec.value) {
+          const errMsg = !dec.ok
+            ? 'Vault decryption failed for tunnel password'
+            : 'Missing tunnel password for user';
+          markQueueJobFailed(db, job, errMsg);
           continue;
         }
         validSpecs.push({
           username: user.username,
-          password: pass,
+          password: dec.value,
           expiresAt: user.expires_at,
           maxConnections: user.max_connections,
           quotaBytes: user.quota_bytes,
           locked: user.status !== 'active',
         });
-        validJobIds.push(job.id);
+        validJobs.push(job);
       }
 
       if (validSpecs.length > 0) {
@@ -259,44 +372,24 @@ export async function processPendingSyncQueue(
           const batchRes = await nodeExecutor.syncUsersBatch(server, validSpecs);
           if (batchRes.ok) {
             const delStmt = db.prepare('DELETE FROM node_sync_queue WHERE id = ?');
-            for (const id of validJobIds) {
-              delStmt.run(id);
+            for (const job of validJobs) {
+              delStmt.run(job.id);
             }
-            succeeded += validJobIds.length;
+            succeeded += validJobs.length;
           } else {
-            const updStmt = db.prepare(
-              'UPDATE node_sync_queue SET attempts = attempts + 1, last_error = ?, next_retry_at = ? WHERE id = ?'
-            );
-            for (const job of syncJobs) {
-              if (!validJobIds.includes(job.id)) continue;
-              const nextAttempts = Number(job.attempts || 0) + 1;
-              updStmt.run(
-                (batchRes.stderr || 'Batch retry failed').slice(0, 240),
-                computeNextRetryIso(nextAttempts),
-                job.id
-              );
+            for (const job of validJobs) {
+              markQueueJobFailed(db, job, batchRes.stderr || 'Batch retry failed');
             }
-            return; // Node currently unreachable; skip remaining jobs this tick
           }
         } catch (err: any) {
-          const updStmt = db.prepare(
-            'UPDATE node_sync_queue SET attempts = attempts + 1, last_error = ?, next_retry_at = ? WHERE id = ?'
-          );
-          for (const job of syncJobs) {
-            if (!validJobIds.includes(job.id)) continue;
-            const nextAttempts = Number(job.attempts || 0) + 1;
-            updStmt.run(
-              String(err?.message || 'Unreachable').slice(0, 240),
-              computeNextRetryIso(nextAttempts),
-              job.id
-            );
+          for (const job of validJobs) {
+            markQueueJobFailed(db, job, String(err?.message || 'Unreachable'));
           }
-          return;
         }
       }
     }
 
-    // 2. Process delete_user / lock_user / unlock_user jobs
+    // 2. Always process security-critical delete_user / lock_user / unlock_user jobs even if sync_user failed
     for (const job of otherJobs) {
       try {
         let ok = false;
@@ -322,24 +415,10 @@ export async function processPendingSyncQueue(
           db.prepare('DELETE FROM node_sync_queue WHERE id = ?').run(job.id);
           succeeded += 1;
         } else {
-          const nextAttempts = Number(job.attempts || 0) + 1;
-          db.prepare('UPDATE node_sync_queue SET attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?').run(
-            nextAttempts,
-            (errText || 'Retry failed').slice(0, 240),
-            computeNextRetryIso(nextAttempts),
-            job.id
-          );
-          break;
+          markQueueJobFailed(db, job, errText || 'Retry failed');
         }
       } catch (err: any) {
-        const nextAttempts = Number(job.attempts || 0) + 1;
-        db.prepare('UPDATE node_sync_queue SET attempts = ?, last_error = ?, next_retry_at = ? WHERE id = ?').run(
-          nextAttempts,
-          String(err?.message || 'Unreachable').slice(0, 240),
-          computeNextRetryIso(nextAttempts),
-          job.id
-        );
-        break;
+        markQueueJobFailed(db, job, String(err?.message || 'Unreachable'));
       }
     }
   });

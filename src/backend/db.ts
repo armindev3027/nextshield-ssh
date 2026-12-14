@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import fs from 'fs';
-import { decryptSecret, encryptSecret, generateEd25519SshKeyPair, isVaultSecretConfigured } from './crypto';
+import { getConfig } from './config';
+import { encryptSecret, generateEd25519SshKeyPair, tryDecryptSecret } from './crypto';
 
 let dbInstance: DatabaseSync | null = null;
 
@@ -22,13 +23,7 @@ function getTableCount(db: DatabaseSync, table: string): number {
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
 
-  if (process.env.NODE_ENV === 'production' && !isVaultSecretConfigured()) {
-    console.warn(
-      '[Security Warning] VAULT_SECRET is not set (>=16 chars). Encrypted node keys and tunnel passwords will not survive server restarts until VAULT_SECRET is configured.'
-    );
-  }
-
-  const dbDir = path.join(process.cwd(), 'data');
+  const dbDir = getConfig().dataDir;
   if (!fs.existsSync(dbDir)) {
     fs.mkdirSync(dbDir, { recursive: true });
   }
@@ -233,7 +228,7 @@ export function getDb(): DatabaseSync {
 
   // Seed default panel settings cleanly if absent
   const defaultSettings: Record<string, string> = {
-    panelName: 'Nexus Connect',
+    panelName: 'NextShield SSH',
     panelSubtitle: 'Ubuntu SSH Tunnel & Node Control Plane',
     panelNameFa: 'نکسوس کانکت',
     panelSubtitleFa: 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
@@ -306,11 +301,56 @@ export function getDb(): DatabaseSync {
 
     dbInstance.prepare(
       'INSERT INTO logs (timestamp, level, source, message) VALUES (?, ?, ?, ?)'
-    ).run(now, 'info', 'system', 'Nexus Connect database initialized with Primary Ubuntu Host.');
+    ).run(now, 'info', 'system', 'NextShield SSH database initialized with Primary Ubuntu Host.');
   }
 
   return dbInstance;
 }
+
+let transactionDepth = 0;
+
+/**
+ * Execute a synchronous database operation inside an immediate transaction,
+ * using SQLite savepoints for nested calls.
+ */
+export function runInTransaction<T>(fn: () => T): T {
+  const db = getDb();
+  const isOutermost = transactionDepth === 0;
+  const savepointName = `tx_sp_${transactionDepth}`;
+
+  if (isOutermost) {
+    db.exec('BEGIN IMMEDIATE');
+  } else {
+    db.exec(`SAVEPOINT ${savepointName}`);
+  }
+  transactionDepth += 1;
+
+  try {
+    const result = fn();
+    if (isOutermost) {
+      db.exec('COMMIT');
+    } else {
+      db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+    }
+    return result;
+  } catch (err) {
+    try {
+      if (isOutermost) {
+        db.exec('ROLLBACK');
+      } else {
+        db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}`);
+        db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+      }
+    } catch {
+      // Ignore rollback errors if connection is already closed or rolled back
+    }
+    throw err;
+  } finally {
+    transactionDepth -= 1;
+  }
+}
+
+let logInsertCount = 0;
 
 export function addSystemLog(level: 'info' | 'warn' | 'error', source: string, message: string): void {
   try {
@@ -321,8 +361,12 @@ export function addSystemLog(level: 'info' | 'warn' | 'error', source: string, m
       source,
       message
     );
-    // Keep log table bounded to last 500 entries
-    db.exec('DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)');
+    logInsertCount += 1;
+    if (logInsertCount >= 50) {
+      logInsertCount = 0;
+      // Keep log table bounded to last 500 entries
+      db.exec('DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)');
+    }
   } catch (err) {
     console.error('[Log Error]', err);
   }
@@ -352,10 +396,17 @@ export function getOrCreateControlPlaneKey(): {
   const existingPub = map.get('controlPlanePublicKey');
   const existingPrivEnc = map.get('controlPlanePrivateKeyEnc');
   const existingFp = map.get('controlPlaneKeyFingerprint');
-  const decrypted = existingPrivEnc ? decryptSecret(existingPrivEnc) : '';
 
-  if (existingPub && decrypted && existingFp) {
-    return { publicKey: existingPub, privateKey: decrypted, fingerprint: existingFp };
+  if (existingPrivEnc) {
+    const res = tryDecryptSecret(existingPrivEnc);
+    if (!res.ok || !res.value) {
+      throw new Error(
+        'Cannot decrypt control-plane private key: VAULT_SECRET does not match the database\'s encrypted control-plane key.'
+      );
+    }
+    if (existingPub && existingFp) {
+      return { publicKey: existingPub, privateKey: res.value, fingerprint: existingFp };
+    }
   }
 
   return rotateControlPlaneKey();

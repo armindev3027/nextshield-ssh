@@ -1,15 +1,19 @@
-import { Router } from 'express';
+import { Request, Router } from 'express';
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
-import { addSystemLog, getDb, getOrCreateControlPlaneKey, saveControlPlaneKey } from '../db';
+import { getConfig } from '../config';
+import { addSystemLog, getDb, getOrCreateControlPlaneKey, runInTransaction, saveControlPlaneKey } from '../db';
 import {
-  decryptSecret,
   encryptSecret,
   generateEd25519SshKeyPair,
   generateSecureToken,
   sha256Hex,
+  tryDecryptSecret,
 } from '../crypto';
 import {
+  isDisallowedRemoteHost,
+  isPrivateOrLoopbackIp,
   isValidHost,
   isValidPort,
   isValidProtocol,
@@ -41,16 +45,37 @@ function isValidFingerprint(fp: unknown): boolean {
   return typeof fp === 'string' && /^SHA256:[A-Za-z0-9+/=-]{20,80}$/.test(fp.trim());
 }
 
-function resolvePublicOrigin(req: any): string {
-  const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
-    .split(',')[0]
-    .trim();
-  const safeProto = protoHeader === 'http' ? 'http' : 'https';
-  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000')
-    .split(',')[0]
-    .trim()
-    .replace(/[^a-zA-Z0-9.:-]/g, '');
-  return `${safeProto}://${hostHeader}`;
+function resolvePublicOrigin(req: Request): string {
+  const config = getConfig();
+  if (config.publicUrl) {
+    try {
+      return new URL(config.publicUrl).origin;
+    } catch {
+      // fall through to request origin
+    }
+  }
+  const proto = req.protocol === 'https' ? 'https' : 'http';
+  const hostHeader = String((typeof req.get === 'function' ? req.get('host') : req.headers.host) || 'localhost:3000').trim();
+  try {
+    return new URL(`${proto}://${hostHeader}`).origin;
+  } catch {
+    return `${proto}://localhost:3000`;
+  }
+}
+
+function normalizeClientIp(raw: string | undefined): string {
+  return String(raw || '').trim().replace(/^::ffff:/i, '');
+}
+
+function extractBodySecret(body: Record<string, any> | undefined): string {
+  if (!body) return '';
+  for (const key of ['secret', 'privateKey', 'password'] as const) {
+    const val = body[key];
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val;
+    }
+  }
+  return '';
 }
 
 function getPendingSyncMap(): Map<number, number> {
@@ -193,8 +218,8 @@ router.post('/test-connection', requireAdmin, async (req, res) => {
   } = req.body || {};
 
   const cleanIp = String(ip || '').trim();
-  if (authType !== 'local' && !isValidHost(cleanIp)) {
-    res.status(400).json({ error: 'Valid IP or hostname is required.' });
+  if (authType !== 'local' && (!isValidHost(cleanIp) || isDisallowedRemoteHost(cleanIp))) {
+    res.status(400).json({ error: 'Valid public or private non-loopback IP/hostname is required.' });
     return;
   }
   if (!isValidPort(sshPort)) {
@@ -202,13 +227,14 @@ router.post('/test-connection', requireAdmin, async (req, res) => {
     return;
   }
 
-  let resolvedSecret = String(secret || '');
+  let resolvedSecret = extractBodySecret(req.body) || String(secret || '');
   if (!resolvedSecret && serverId && (authType === 'key' || authType === 'password')) {
     const existing = getDb()
       .prepare('SELECT encrypted_secret FROM servers WHERE id = ?')
       .get(Number(serverId)) as { encrypted_secret?: string } | undefined;
     if (existing?.encrypted_secret) {
-      resolvedSecret = decryptSecret(existing.encrypted_secret);
+      const dec = tryDecryptSecret(existing.encrypted_secret);
+      resolvedSecret = dec.ok ? dec.value : '';
     }
   }
 
@@ -305,9 +331,11 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
   if (typeof panelUrl === 'string' && panelUrl.trim()) {
     try {
       const parsed = new URL(panelUrl.trim());
-      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-        origin = parsed.origin;
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        res.status(400).json({ error: 'Panel URL must use http or https.' });
+        return;
       }
+      origin = parsed.origin;
     } catch {
       res.status(400).json({ error: 'Invalid panel URL format.' });
       return;
@@ -413,6 +441,10 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
     res.status(400).json({ error: 'Valid node name and IP/hostname are required.' });
     return;
   }
+  if (isDisallowedRemoteHost(cleanIp)) {
+    res.status(400).json({ error: 'Loopback, link-local, and metadata hosts are not allowed for remote servers.' });
+    return;
+  }
 
   const finalSshPort = targetSshPort ? Number(targetSshPort) : Number(sshPort);
   const ports = [sshPort, finalSshPort, dropbearPort, wsPort, stunnelPort, udpgwPort];
@@ -459,48 +491,25 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
 
   const db = getDb();
   const nowIso = new Date().toISOString();
-  const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
-  let serverId: number;
+  const parsedGroupId = groupId ? Number(groupId) : null;
 
-  if (existing) {
-    serverId = existing.id;
-    db.prepare(`
-      UPDATE servers
-      SET name = ?, location = ?, mode = 'remote',
-          ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
-          enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
-          ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
-          host_fingerprint = ?, os_info = ?, status = 'online', latency_ms = ?,
-          consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
-      WHERE id = ?
-    `).run(
-      cleanName,
-      sanitizeText(location, 40) || 'Global',
-      finalSshPort,
-      Number(dropbearPort),
-      Number(wsPort),
-      Number(stunnelPort),
-      Number(udpgwPort),
-      bootRes.hostFingerprint,
-      sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
-      bootRes.latencyMs,
-      nowIso,
-      serverId
-    );
-    nodeExecutor.dispose(serverId);
-  } else {
-    const ins = db
-      .prepare(`
-        INSERT INTO servers (
-          name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
-          enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
-          ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
-          custom_config, status, last_checked_at, created_at
-        ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, ?, '', 'online', ?, ?)
-      `)
-      .run(
+  const { serverId, hadExisting } = runInTransaction(() => {
+    const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
+    let id: number;
+
+    if (existing) {
+      id = existing.id;
+      db.prepare(`
+        UPDATE servers
+        SET name = ?, location = ?, mode = 'remote',
+            ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
+            enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
+            ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
+            host_fingerprint = ?, os_info = ?, status = 'online', latency_ms = ?,
+            consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
+        WHERE id = ?
+      `).run(
         cleanName,
-        cleanIp,
         sanitizeText(location, 40) || 'Global',
         finalSshPort,
         Number(dropbearPort),
@@ -511,23 +520,54 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
         sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
         bootRes.latencyMs,
         nowIso,
-        nowIso
+        id
       );
-    serverId = Number(ins.lastInsertRowid);
-  }
+    } else {
+      const ins = db
+        .prepare(`
+          INSERT INTO servers (
+            name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
+            enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
+            ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
+            custom_config, status, last_checked_at, created_at
+          ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, ?, '', 'online', ?, ?)
+        `)
+        .run(
+          cleanName,
+          cleanIp,
+          sanitizeText(location, 40) || 'Global',
+          finalSshPort,
+          Number(dropbearPort),
+          Number(wsPort),
+          Number(stunnelPort),
+          Number(udpgwPort),
+          bootRes.hostFingerprint,
+          sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
+          bootRes.latencyMs,
+          nowIso,
+          nowIso
+        );
+      id = Number(ins.lastInsertRowid);
+    }
 
-  const parsedGroupId = groupId ? Number(groupId) : null;
-  if (parsedGroupId) {
-    const grp = db
-      .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
-      .get(parsedGroupId) as { id: number; server_ids: string } | undefined;
-    if (grp) {
-      const ids: number[] = JSON.parse(grp.server_ids || '[]');
-      if (!ids.includes(serverId)) {
-        ids.push(serverId);
-        db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
+    if (parsedGroupId) {
+      const grp = db
+        .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
+        .get(parsedGroupId) as { id: number; server_ids: string } | undefined;
+      if (grp) {
+        const ids: number[] = JSON.parse(grp.server_ids || '[]');
+        if (!ids.includes(id)) {
+          ids.push(id);
+          db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
+        }
       }
     }
+
+    return { serverId: id, hadExisting: Boolean(existing) };
+  });
+
+  if (hadExisting) {
+    nodeExecutor.dispose(serverId);
   }
 
   const queuedUsers = enqueuePoolUsersForNewServer(serverId);
@@ -567,7 +607,7 @@ router.get('/enroll/script/:token', enrollLimiter, (req, res) => {
     res
       .status(404)
       .type('text/plain')
-      .send('echo "Enrollment token expired or already used. Generate a new one in Nexus Connect." >&2; exit 1\n');
+      .send('echo "Enrollment token expired or already used. Generate a new one in NextShield SSH." >&2; exit 1\n');
     return;
   }
 
@@ -580,17 +620,17 @@ router.get('/enroll/script/:token', enrollLimiter, (req, res) => {
 set -euo pipefail
 
 if [ "\${EUID}" -ne 0 ]; then
-  echo "[Nexus Connect] Please run with sudo or as root." >&2
+  echo "[NextShield SSH] Please run with sudo or as root." >&2
   exit 1
 fi
 
 echo "================================================================"
-echo "  Nexus Connect — Automated Hardened Ubuntu Node Enrollment"
+echo "  NextShield SSH — Automated Hardened Ubuntu Node Enrollment"
 echo "  Control Key Fingerprint: ${key.fingerprint}"
 echo "================================================================"
 
 # 1. Install Control-Plane Ed25519 Public Key for Zero-Password Auth
-echo "[1/4] Installing Nexus Connect Ed25519 SSH key..."
+echo "[1/4] Installing NextShield SSH Ed25519 SSH key..."
 mkdir -p /root/.ssh
 chmod 700 /root/.ssh
 touch /root/.ssh/authorized_keys
@@ -620,7 +660,7 @@ HOST_FP="$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 2>/dev/nul
 OS_INFO="$(. /etc/os-release 2>/dev/null && echo "\${PRETTY_NAME}" || uname -sr)"
 
 # 4. Complete Single-Use Registration Callback with Control Plane
-echo "[4/4] Registering node (\${PUBLIC_IP}) with Nexus Connect control plane..."
+echo "[4/4] Registering node (\${PUBLIC_IP}) with NextShield SSH control plane..."
 PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"ip":sys.argv[2],"hostFingerprint":sys.argv[3],"osInfo":sys.argv[4]}))' '${token}' "\${PUBLIC_IP}" "\${HOST_FP}" "\${OS_INFO}")"
 
 RESP="$(curl -fsSL -X POST "${origin}/api/servers/enroll/complete" \\
@@ -649,8 +689,8 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
   }
 
   const cleanIp = String(ip || '').trim();
-  if (!isValidHost(cleanIp)) {
-    res.status(400).json({ error: 'Valid node IP or hostname is required.' });
+  if (!isValidHost(cleanIp) || isDisallowedRemoteHost(cleanIp)) {
+    res.status(400).json({ error: 'Valid non-loopback node IP or hostname is required.' });
     return;
   }
 
@@ -659,69 +699,56 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
     return;
   }
 
-  const db = getDb();
-  const nowIso = new Date().toISOString();
-  const tokenHash = sha256Hex(token);
-
-  // Atomically consume single-use token so concurrent replays cannot register twice
-  const consume = db
-    .prepare('UPDATE node_enrollments SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?')
-    .run(nowIso, tokenHash, nowIso);
-
-  if (consume.changes === 0) {
-    res.status(404).json({ error: 'Enrollment token expired or already consumed.' });
+  const callerIp = normalizeClientIp(req.ip || req.socket.remoteAddress);
+  const callerIsPublicV4 = net.isIPv4(callerIp) && !isPrivateOrLoopbackIp(callerIp);
+  const reportedIsPublicV4 = net.isIPv4(cleanIp) && !isPrivateOrLoopbackIp(cleanIp);
+  if (callerIsPublicV4 && reportedIsPublicV4 && callerIp !== cleanIp) {
+    addSystemLog(
+      'warn',
+      'security',
+      `Rejected enrollment callback from mismatched public IP ${callerIp} claiming node IP ${cleanIp}.`
+    );
+    res.status(403).json({ error: 'Enrollment source IP does not match reported node IP.' });
     return;
   }
 
-  const enrollment = db
-    .prepare('SELECT * FROM node_enrollments WHERE token_hash = ?')
-    .get(tokenHash) as any;
-
+  const db = getDb();
+  const nowIso = new Date().toISOString();
+  const tokenHash = sha256Hex(token);
   const cleanFp = String(hostFingerprint || '').trim();
   const cleanOs = sanitizeText(osInfo || 'Ubuntu Linux', 100);
 
-  // Idempotent update if this IP was previously registered
-  const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
-  let serverId: number;
+  const txResult = runInTransaction(() => {
+    // Atomically consume single-use token so concurrent replays cannot register twice
+    const consume = db
+      .prepare('UPDATE node_enrollments SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?')
+      .run(nowIso, tokenHash, nowIso);
 
-  if (existing) {
-    serverId = existing.id;
-    db.prepare(`
-      UPDATE servers
-      SET name = ?, location = ?, mode = 'remote',
-          ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
-          enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
-          ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
-          host_fingerprint = ?, os_info = ?, status = 'online',
-          consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
-      WHERE id = ?
-    `).run(
-      enrollment.name,
-      enrollment.location || 'Global',
-      enrollment.ssh_port,
-      enrollment.dropbear_port,
-      enrollment.ws_port,
-      enrollment.stunnel_port,
-      enrollment.udpgw_port,
-      cleanFp,
-      cleanOs,
-      nowIso,
-      serverId
-    );
-    nodeExecutor.dispose(serverId);
-  } else {
-    const ins = db
-      .prepare(`
-        INSERT INTO servers (
-          name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
-          enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
-          ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info,
-          custom_config, status, last_checked_at, created_at
-        ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, '', 'online', ?, ?)
-      `)
-      .run(
+    if (consume.changes === 0) {
+      return { found: false as const };
+    }
+
+    const enrollment = db
+      .prepare('SELECT * FROM node_enrollments WHERE token_hash = ?')
+      .get(tokenHash) as any;
+
+    // Idempotent update if this IP was previously registered
+    const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
+    let id: number;
+
+    if (existing) {
+      id = existing.id;
+      db.prepare(`
+        UPDATE servers
+        SET name = ?, location = ?, mode = 'remote',
+            ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
+            enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
+            ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
+            host_fingerprint = ?, os_info = ?, status = 'online',
+            consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
+        WHERE id = ?
+      `).run(
         enrollment.name,
-        cleanIp,
         enrollment.location || 'Global',
         enrollment.ssh_port,
         enrollment.dropbear_port,
@@ -731,27 +758,69 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
         cleanFp,
         cleanOs,
         nowIso,
-        nowIso
+        id
       );
-    serverId = Number(ins.lastInsertRowid);
-  }
+    } else {
+      const ins = db
+        .prepare(`
+          INSERT INTO servers (
+            name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
+            enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
+            ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info,
+            custom_config, status, last_checked_at, created_at
+          ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, '', 'online', ?, ?)
+        `)
+        .run(
+          enrollment.name,
+          cleanIp,
+          enrollment.location || 'Global',
+          enrollment.ssh_port,
+          enrollment.dropbear_port,
+          enrollment.ws_port,
+          enrollment.stunnel_port,
+          enrollment.udpgw_port,
+          cleanFp,
+          cleanOs,
+          nowIso,
+          nowIso
+        );
+      id = Number(ins.lastInsertRowid);
+    }
 
-  // Attach node to requested group (if provided)
-  if (enrollment.group_id) {
-    const grp = db
-      .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
-      .get(enrollment.group_id) as { id: number; server_ids: string } | undefined;
-    if (grp) {
-      const ids: number[] = JSON.parse(grp.server_ids || '[]');
-      if (!ids.includes(serverId)) {
-        ids.push(serverId);
-        db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
+    // Attach node to requested group (if provided)
+    if (enrollment.group_id) {
+      const grp = db
+        .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
+        .get(enrollment.group_id) as { id: number; server_ids: string } | undefined;
+      if (grp) {
+        const ids: number[] = JSON.parse(grp.server_ids || '[]');
+        if (!ids.includes(id)) {
+          ids.push(id);
+          db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
+        }
       }
     }
+
+    // Persist enrolled server ID on the token record so the live onboarding UI detects completion immediately
+    db.prepare('UPDATE node_enrollments SET enrolled_server_id = ? WHERE token_hash = ?').run(id, tokenHash);
+
+    return {
+      found: true as const,
+      serverId: id,
+      hadExisting: Boolean(existing),
+      enrollmentName: String(enrollment.name),
+    };
+  });
+
+  if (!txResult.found) {
+    res.status(404).json({ error: 'Enrollment token expired or already consumed.' });
+    return;
   }
 
-  // Persist enrolled server ID on the token record so the live onboarding UI detects completion immediately
-  db.prepare('UPDATE node_enrollments SET enrolled_server_id = ? WHERE token_hash = ?').run(serverId, tokenHash);
+  const { serverId, hadExisting, enrollmentName } = txResult;
+  if (hadExisting) {
+    nodeExecutor.dispose(serverId);
+  }
 
   // Enqueue existing pool users and start syncing them in background immediately
   const queuedUsers = enqueuePoolUsersForNewServer(serverId);
@@ -762,7 +831,7 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
   addSystemLog(
     'info',
     'nodes',
-    `Auto-joined node '${enrollment.name}' (${cleanIp}, pinned: ${cleanFp ? 'yes' : 'TOFU'}, queued ${queuedUsers} user(s)).`
+    `Auto-joined node '${enrollmentName}' (${cleanIp}, pinned: ${cleanFp ? 'yes' : 'TOFU'}, queued ${queuedUsers} user(s)).`
   );
 
   res.status(201).json({
@@ -817,6 +886,10 @@ router.post('/', requireAdmin, async (req, res) => {
     res.status(400).json({ error: 'Valid node name and IP/hostname are required.' });
     return;
   }
+  if (isDisallowedRemoteHost(cleanIp)) {
+    res.status(400).json({ error: 'Loopback, link-local, and metadata hosts are not allowed for remote servers.' });
+    return;
+  }
 
   const ports = [sshPort, dropbearPort, wsPort, stunnelPort, udpgwPort];
   if (!ports.every(isValidPort)) {
@@ -830,6 +903,10 @@ router.post('/', requireAdmin, async (req, res) => {
   }
 
   const safeMode = mode === 'local' ? 'local' : 'remote';
+  if (safeMode === 'remote' && isDisallowedRemoteHost(cleanIp)) {
+    res.status(400).json({ error: 'Loopback, link-local, and metadata hosts are not allowed for remote servers.' });
+    return;
+  }
   const safeAuth =
     safeMode === 'local'
       ? 'local'
@@ -838,8 +915,9 @@ router.post('/', requireAdmin, async (req, res) => {
       : authType === 'password'
       ? 'password'
       : 'key';
+  const rawSecret = extractBodySecret(req.body) || String(secret || '');
   const encrypted =
-    safeMode === 'local' || safeAuth === 'managed_key' ? '' : encryptSecret(String(secret || ''));
+    safeMode === 'local' || safeAuth === 'managed_key' ? '' : encryptSecret(rawSecret);
   const now = new Date().toISOString();
 
   try {
@@ -936,6 +1014,12 @@ router.put('/:id', requireAdmin, (req, res) => {
     return;
   }
 
+  const nextMode = body.mode === 'local' || body.mode === 'remote' ? body.mode : existing.mode;
+  if (nextMode === 'remote' && isDisallowedRemoteHost(nextIp)) {
+    res.status(400).json({ error: 'Loopback, link-local, and metadata hosts are not allowed for remote servers.' });
+    return;
+  }
+
   const nextSshPort = body.sshPort !== undefined ? Number(body.sshPort) : existing.ssh_port;
   const nextDbPort = body.dropbearPort !== undefined ? Number(body.dropbearPort) : existing.dropbear_port;
   const nextWsPort = body.wsPort !== undefined ? Number(body.wsPort) : existing.ws_port;
@@ -952,18 +1036,18 @@ router.put('/:id', requireAdmin, (req, res) => {
     return;
   }
 
-  const nextMode = body.mode === 'local' || body.mode === 'remote' ? body.mode : existing.mode;
   const nextAuthType =
     nextMode === 'local'
       ? 'local'
       : body.authType === 'managed_key' || body.authType === 'password' || body.authType === 'key'
       ? body.authType
       : existing.auth_type;
+  const suppliedSecret = extractBodySecret(body);
   const nextSecret =
     nextAuthType === 'local' || nextAuthType === 'managed_key'
       ? ''
-      : typeof body.secret === 'string' && body.secret.trim().length > 0
-      ? encryptSecret(body.secret)
+      : suppliedSecret.length > 0
+      ? encryptSecret(suppliedSecret)
       : existing.encrypted_secret;
   const nextFingerprint =
     body.hostFingerprint !== undefined
@@ -1020,18 +1104,20 @@ router.delete('/:id', requireAdmin, (req, res) => {
   }
 
   nodeExecutor.dispose(serverId);
-  db.prepare('DELETE FROM node_sync_queue WHERE server_id = ?').run(serverId);
-  db.prepare('DELETE FROM servers WHERE id = ?').run(serverId);
+  runInTransaction(() => {
+    db.prepare('DELETE FROM node_sync_queue WHERE server_id = ?').run(serverId);
+    db.prepare('DELETE FROM servers WHERE id = ?').run(serverId);
 
-  // Remove deleted server ID from any node groups
-  const groups = db.prepare('SELECT id, server_ids FROM groups').all() as Array<{ id: number; server_ids: string }>;
-  const updateGrp = db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?');
-  for (const g of groups) {
-    const ids: number[] = JSON.parse(g.server_ids || '[]');
-    if (ids.includes(serverId)) {
-      updateGrp.run(JSON.stringify(ids.filter(id => id !== serverId)), g.id);
+    // Remove deleted server ID from any node groups
+    const groups = db.prepare('SELECT id, server_ids FROM groups').all() as Array<{ id: number; server_ids: string }>;
+    const updateGrp = db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?');
+    for (const g of groups) {
+      const ids: number[] = JSON.parse(g.server_ids || '[]');
+      if (ids.includes(serverId)) {
+        updateGrp.run(JSON.stringify(ids.filter(id => id !== serverId)), g.id);
+      }
     }
-  }
+  });
 
   addSystemLog('warn', 'nodes', `Node '${existing.name}' removed.`);
   res.json({ success: true });
@@ -1211,11 +1297,11 @@ router.post('/:id/sync-users', requireAdmin, async (req, res) => {
 
   const specs: BatchSyncUserSpec[] = [];
   for (const u of targetUsers) {
-    const pass = decryptSecret(u.encrypted_tunnel_password);
-    if (!pass) continue;
+    const dec = tryDecryptSecret(u.encrypted_tunnel_password);
+    if (!dec.ok || !dec.value) continue;
     specs.push({
       username: u.username,
-      password: pass,
+      password: dec.value,
       expiresAt: u.expires_at,
       maxConnections: u.max_connections,
       quotaBytes: u.quota_bytes,

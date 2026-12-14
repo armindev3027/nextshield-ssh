@@ -1,106 +1,145 @@
 import { Router } from 'express';
-import { addSystemLog, getDb } from '../db';
+import { getConfig } from '../config';
+import { addSystemLog, getDb, runInTransaction } from '../db';
 import { isValidPid } from '../validators';
 import { requireAdmin } from '../middleware/auth';
-import { nodeExecutor, ServerRecord } from '../services/NodeExecutor';
+import { ClusterSessionItem, evaluateClusterSessionLimits } from '../domain/rules';
+import { nodeExecutor, runWithConcurrency, ServerRecord } from '../services/NodeExecutor';
 
 const router = Router();
 
-// Refresh and return live sessions across all nodes
-router.get('/', requireAdmin, async (req, res) => {
+function listSerializedSessions() {
+  const db = getDb();
+  const rows = db
+    .prepare(`
+      SELECT s.*, u.name as user_name, srv.name as server_name
+      FROM sessions s
+      LEFT JOIN users u ON u.id = s.user_id
+      LEFT JOIN servers srv ON srv.id = s.server_id
+      ORDER BY s.started_at DESC
+    `)
+    .all() as any[];
+
+  return rows.map(r => ({
+    id: r.id,
+    userId: r.user_id,
+    username: r.username,
+    userName: r.user_name || r.username,
+    serverId: r.server_id,
+    serverName: r.server_name || `Node #${r.server_id}`,
+    clientIp: r.client_ip,
+    pid: r.pid,
+    protocol: r.protocol,
+    startedAt: r.started_at,
+    bytesUsed: r.bytes_used,
+  }));
+}
+
+// Strictly read-only session listing
+router.get('/', requireAdmin, (_req, res) => {
   try {
-    const db = getDb();
-    const shouldRefresh = req.query.refresh !== 'false';
-
-    if (shouldRefresh && nodeExecutor.isHostExecutionEnabled()) {
-      const servers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
-      const users = db.prepare('SELECT id, username, expiry_mode, expiry_days, first_connected_at, max_connections FROM users').all() as any[];
-      const userMap = new Map<string, any>();
-      for (const u of users) userMap.set(u.username, u);
-
-      for (const server of servers) {
-        const { sessions, sandbox } = await nodeExecutor.readLiveSessions(server);
-        if (sandbox) continue;
-
-        db.prepare('DELETE FROM sessions WHERE server_id = ?').run(server.id);
-        const insertSess = db.prepare(`
-          INSERT OR REPLACE INTO sessions (id, user_id, username, server_id, client_ip, pid, protocol, started_at, bytes_used)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-        `);
-
-        const countsByUser = new Map<string, number>();
-
-        for (const s of sessions) {
-          const matchedUser = userMap.get(s.username);
-          const curCount = (countsByUser.get(s.username) || 0) + 1;
-          countsByUser.set(s.username, curCount);
-
-          // Enforce maxConnections live if user exceeds limit
-          if (matchedUser && curCount > matchedUser.max_connections) {
-            await nodeExecutor.killPid(server, s.pid);
-            addSystemLog(
-              'warn',
-              'sessions',
-              `Auto-kicked extra session (PID ${s.pid}) for '${s.username}' on ${server.name} (limit ${matchedUser.max_connections}).`
-            );
-            continue;
-          }
-
-          // Activate first_connect expiry timer on first observed connection
-          if (matchedUser && matchedUser.expiry_mode === 'first_connect' && !matchedUser.first_connected_at) {
-            const nowIso = new Date().toISOString();
-            const expIso = new Date(Date.now() + matchedUser.expiry_days * 24 * 60 * 60 * 1000).toISOString();
-            db.prepare('UPDATE users SET first_connected_at = ?, expires_at = ? WHERE id = ?').run(
-              nowIso,
-              expIso,
-              matchedUser.id
-            );
-            matchedUser.first_connected_at = nowIso;
-            addSystemLog('info', 'users', `First connection detected for '${s.username}'; expiry set to ${expIso.slice(0, 10)}.`);
-          }
-
-          insertSess.run(
-            `${server.id}-${s.pid}`,
-            matchedUser?.id ?? null,
-            s.username,
-            server.id,
-            s.clientIp,
-            s.pid,
-            s.protocol,
-            s.startedAt
-          );
-        }
-      }
-    }
-
-    const rows = db
-      .prepare(`
-        SELECT s.*, u.name as user_name, srv.name as server_name
-        FROM sessions s
-        LEFT JOIN users u ON u.id = s.user_id
-        LEFT JOIN servers srv ON srv.id = s.server_id
-        ORDER BY s.started_at DESC
-      `)
-      .all() as any[];
-
-    res.json(
-      rows.map(r => ({
-        id: r.id,
-        userId: r.user_id,
-        username: r.username,
-        userName: r.user_name || r.username,
-        serverId: r.server_id,
-        serverName: r.server_name || `Node #${r.server_id}`,
-        clientIp: r.client_ip,
-        pid: r.pid,
-        protocol: r.protocol,
-        startedAt: r.started_at,
-        bytesUsed: r.bytes_used,
-      }))
-    );
+    res.json(listSerializedSessions());
   } catch (err) {
     console.error('[GET /api/sessions]', err);
     res.status(500).json({ error: 'Failed to load sessions' });
+  }
+});
+
+// Explicit admin-triggered live session sync across all nodes
+router.post('/refresh', requireAdmin, async (_req, res) => {
+  try {
+    const db = getDb();
+    const allServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+    const allowLocal = nodeExecutor.isHostExecutionEnabled() || getConfig().sandboxMode;
+    const servers = allServers.filter(s => s.mode !== 'local' || allowLocal);
+
+    if (servers.length > 0) {
+      const serverMap = new Map<number, ServerRecord>(servers.map(s => [s.id, s]));
+      const users = db
+        .prepare('SELECT id, username, expiry_mode, expiry_days, first_connected_at, max_connections FROM users')
+        .all() as any[];
+      const userMap = new Map<string, any>();
+      const maxConnByUser = new Map<string, number>();
+      for (const u of users) {
+        userMap.set(u.username, u);
+        maxConnByUser.set(u.username, Number(u.max_connections || 2));
+      }
+
+      const polledServerIds: number[] = [];
+      const clusterSessions: ClusterSessionItem[] = [];
+
+      await runWithConcurrency(servers, 6, async server => {
+        const { sessions, sandbox, ok } = await nodeExecutor.readLiveSessions(server);
+        if (sandbox || ok === false) return;
+        polledServerIds.push(server.id);
+        for (const s of sessions) {
+          clusterSessions.push({
+            serverId: server.id,
+            serverName: server.name,
+            username: s.username,
+            pid: s.pid,
+            clientIp: s.clientIp,
+            protocol: s.protocol,
+            startedAt: s.startedAt,
+          });
+        }
+      });
+
+      if (polledServerIds.length > 0) {
+        const { kept, excess } = evaluateClusterSessionLimits(clusterSessions, maxConnByUser);
+
+        await runWithConcurrency(excess, 6, async ex => {
+          const srv = serverMap.get(ex.serverId);
+          if (!srv) return;
+          await nodeExecutor.killPid(srv, ex.pid);
+          addSystemLog(
+            'warn',
+            'sessions',
+            `Auto-kicked extra session (PID ${ex.pid}) for '${ex.username}' on ${ex.serverName}.`
+          );
+        });
+
+        runInTransaction(() => {
+          const delStmt = db.prepare('DELETE FROM sessions WHERE server_id = ?');
+          for (const srvId of polledServerIds) {
+            delStmt.run(srvId);
+          }
+
+          const insertSess = db.prepare(`
+            INSERT OR REPLACE INTO sessions (id, user_id, username, server_id, client_ip, pid, protocol, started_at, bytes_used)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+          `);
+          const updateFirstConnect = db.prepare('UPDATE users SET first_connected_at = ?, expires_at = ? WHERE id = ?');
+
+          for (const s of kept) {
+            const matchedUser = userMap.get(s.username);
+            if (matchedUser && matchedUser.expiry_mode === 'first_connect' && !matchedUser.first_connected_at) {
+              const nowIso = new Date().toISOString();
+              const expIso = new Date(Date.now() + matchedUser.expiry_days * 24 * 60 * 60 * 1000).toISOString();
+              updateFirstConnect.run(nowIso, expIso, matchedUser.id);
+              matchedUser.first_connected_at = nowIso;
+              addSystemLog('info', 'users', `First connection detected for '${s.username}'; expiry set to ${expIso.slice(0, 10)}.`);
+            }
+
+            insertSess.run(
+              `${s.serverId}-${s.pid}`,
+              matchedUser?.id ?? null,
+              s.username,
+              s.serverId,
+              s.clientIp,
+              s.pid,
+              s.protocol,
+              s.startedAt
+            );
+          }
+        });
+      }
+    }
+
+    res.json(listSerializedSessions());
+  } catch (err) {
+    console.error('[POST /api/sessions/refresh]', err);
+    res.status(500).json({ error: 'Failed to refresh sessions' });
   }
 });
 

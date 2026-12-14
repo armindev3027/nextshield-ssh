@@ -1,3 +1,5 @@
+import net from 'net';
+
 const RESERVED_LINUX_USERS = new Set([
   'root', 'daemon', 'bin', 'sys', 'sync', 'games', 'man', 'lp', 'mail',
   'news', 'uucp', 'proxy', 'www-data', 'backup', 'list', 'irc', 'gnats',
@@ -41,10 +43,115 @@ export function isValidHost(host: unknown): host is string {
 
 export function isValidIpAddress(ip: unknown): ip is string {
   if (typeof ip !== 'string') return false;
-  const trimmed = ip.trim();
-  const ipv4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-  const ipv6 = /^[0-9a-fA-F:]{2,39}$/;
-  return ipv4.test(trimmed) || (trimmed.includes(':') && ipv6.test(trimmed));
+  return net.isIP(ip.trim()) !== 0;
+}
+
+function normalizeIpInput(raw: string): string {
+  let s = raw.trim().toLowerCase();
+  if (s.startsWith('[') && s.endsWith(']')) {
+    s = s.slice(1, -1);
+  }
+  const zoneIdx = s.indexOf('%');
+  if (zoneIdx !== -1) {
+    s = s.slice(0, zoneIdx);
+  }
+  return s;
+}
+
+function isDisallowedIpv4Octets(a: number, b: number): boolean {
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 0) return true; // 0.0.0.0/8 unspecified / current network
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+  return false;
+}
+
+function parseIpv6Hextets(addr: string): number[] | null {
+  let normalized = addr;
+  if (normalized.includes('.')) {
+    const lastColon = normalized.lastIndexOf(':');
+    if (lastColon === -1) return null;
+    const ipv4Part = normalized.slice(lastColon + 1);
+    if (!net.isIPv4(ipv4Part)) return null;
+    const octets = ipv4Part.split('.').map(Number);
+    const h1 = ((octets[0] << 8) | octets[1]) >>> 0;
+    const h2 = ((octets[2] << 8) | octets[3]) >>> 0;
+    normalized = `${normalized.slice(0, lastColon + 1)}${h1.toString(16)}:${h2.toString(16)}`;
+  }
+
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+
+  if (halves.length === 1) {
+    const parts = halves[0].split(':');
+    if (parts.length !== 8) return null;
+    return parts.map(p => parseInt(p, 16));
+  }
+
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+
+  const hextets: number[] = [];
+  for (const p of left) hextets.push(parseInt(p, 16));
+  for (let i = 0; i < missing; i++) hextets.push(0);
+  for (const p of right) hextets.push(parseInt(p, 16));
+  return hextets;
+}
+
+/**
+ * Returns true if the given IP is loopback, unspecified, link-local / cloud metadata,
+ * or an IPv4-mapped IPv6 representation of those ranges.
+ */
+export function isPrivateOrLoopbackIp(ip: string): boolean {
+  if (typeof ip !== 'string') return false;
+  const addr = normalizeIpInput(ip);
+  if (!addr) return false;
+
+  if (net.isIPv4(addr)) {
+    const [a, b] = addr.split('.').map(Number);
+    return isDisallowedIpv4Octets(a, b);
+  }
+
+  if (net.isIPv6(addr)) {
+    const h = parseIpv6Hextets(addr);
+    if (!h) return false;
+
+    const isAllZero = h.every(v => v === 0);
+    if (isAllZero) return true; // ::
+
+    const isLoopbackV6 =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 &&
+      h[4] === 0 && h[5] === 0 && h[6] === 0 && h[7] === 1;
+    if (isLoopbackV6) return true; // ::1
+
+    if ((h[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96)
+    const isIpv4Mapped =
+      h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff;
+    if (isIpv4Mapped) {
+      const a = (h[6] >> 8) & 0xff;
+      const b = h[6] & 0xff;
+      return isDisallowedIpv4Octets(a, b);
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Returns true for hostnames/IPs that must not be targeted as remote SSH nodes
+ * (localhost, *.localhost, loopback, unspecified, and link-local/metadata IPs).
+ */
+export function isDisallowedRemoteHost(host: string): boolean {
+  if (typeof host !== 'string') return true;
+  const normalized = host.trim().toLowerCase().replace(/\.+$/, '');
+  if (!normalized) return true;
+  if (normalized === 'localhost' || normalized.endsWith('.localhost')) {
+    return true;
+  }
+  return isPrivateOrLoopbackIp(normalized);
 }
 
 export function isValidPort(port: unknown): port is number {

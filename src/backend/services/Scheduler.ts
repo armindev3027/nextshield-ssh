@@ -4,6 +4,7 @@ import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
 import { executeUserSyncAcrossServers, processPendingSyncQueue } from './SyncQueue';
 
 let timer: NodeJS.Timeout | null = null;
+let initialTimer: NodeJS.Timeout | null = null;
 let tickInFlight = false;
 
 const MAX_FLEET_CONCURRENCY = 6;
@@ -57,32 +58,60 @@ async function runHousekeepingTick(): Promise<void> {
     await runWithConcurrency(activePollServers, MAX_FLEET_CONCURRENCY, async srv => {
       if (srv.mode === 'local' && !nodeExecutor.isHostExecutionEnabled()) return;
 
-      const { deltas, sandbox: trafficSandbox } = await nodeExecutor.collectUserTrafficDeltas(srv);
-      if (!trafficSandbox) {
-        for (const [uname, bytes] of Object.entries(deltas)) {
-          incUsageStmt.run(bytes, uname);
+      try {
+        const trafficRes = await nodeExecutor.collectUserTrafficDeltas(srv);
+        if (!trafficRes.sandbox && trafficRes.ok !== false) {
+          for (const [uname, bytes] of Object.entries(trafficRes.deltas)) {
+            incUsageStmt.run(bytes, uname);
+          }
         }
-      }
 
-      const { sessions, sandbox: sessSandbox } = await nodeExecutor.readLiveSessions(srv);
-      if (!sessSandbox) {
-        polledSessionServers.add(srv.id);
-        for (const s of sessions) {
-          clusterSessions.push({
-            serverId: srv.id,
-            serverName: srv.name,
-            username: s.username,
-            pid: s.pid,
-            clientIp: s.clientIp,
-            protocol: s.protocol,
-            startedAt: s.startedAt,
-          });
+        const sessRes = await nodeExecutor.readLiveSessions(srv);
+        if (!sessRes.sandbox && sessRes.ok !== false) {
+          polledSessionServers.add(srv.id);
+          for (const s of sessRes.sessions) {
+            clusterSessions.push({
+              serverId: srv.id,
+              serverName: srv.name,
+              username: s.username,
+              pid: s.pid,
+              clientIp: s.clientIp,
+              protocol: s.protocol,
+              startedAt: s.startedAt,
+            });
+          }
         }
+      } catch (err) {
+        console.error(`[Scheduler] Session/traffic poll failed for '${srv.name}' (${srv.ip}):`, err);
       }
     });
 
     // Enforce maxConnections globally across the entire cluster (prevents multi-node limit bypass)
     if (polledSessionServers.size > 0) {
+      // Preserve existing started_at for already-active sessions across polling ticks
+      const existingSessionStarts = new Map<string, string>();
+      const selSess = db.prepare('SELECT server_id, pid, username, started_at FROM sessions WHERE server_id = ?');
+      for (const srvId of polledSessionServers) {
+        const existingRows = selSess.all(srvId) as Array<{
+          server_id: number;
+          pid: number;
+          username: string;
+          started_at: string;
+        }>;
+        for (const r of existingRows) {
+          if (r.started_at) {
+            existingSessionStarts.set(`${r.server_id}-${r.pid}-${r.username}`, r.started_at);
+          }
+        }
+      }
+
+      for (const s of clusterSessions) {
+        const priorStart = existingSessionStarts.get(`${s.serverId}-${s.pid}-${s.username}`);
+        if (priorStart) {
+          s.startedAt = priorStart;
+        }
+      }
+
       const { kept, excess } = evaluateClusterSessionLimits(clusterSessions, maxConnByUser);
 
       await runWithConcurrency(excess, MAX_FLEET_CONCURRENCY, async ex => {
@@ -157,7 +186,24 @@ async function runHousekeepingTick(): Promise<void> {
     // 4. Collect rolling metrics & drive per-node circuit breakers in parallel (max 6 nodes at once)
     const label = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
     await runWithConcurrency(activePollServers, MAX_FLEET_CONCURRENCY, async srv => {
-      const metrics = await nodeExecutor.collectMetrics(srv);
+      let metrics;
+      try {
+        metrics = await nodeExecutor.collectMetrics(srv);
+      } catch (err: any) {
+        metrics = {
+          cpuUsage: 0,
+          ramUsage: 0,
+          diskUsage: 0,
+          uptime: '',
+          networkIn: 0,
+          networkOut: 0,
+          services: {},
+          sandbox: false,
+          reachable: false,
+          latencyMs: 0,
+          error: err?.message || 'Metrics probe failed',
+        };
+      }
 
       if (!metrics.reachable) {
         const failures = Number(srv.consecutive_failures || 0) + 1;
@@ -224,7 +270,8 @@ async function runHousekeepingTick(): Promise<void> {
 
 export function startScheduler(): void {
   if (timer) return;
-  setTimeout(() => {
+  initialTimer = setTimeout(() => {
+    initialTimer = null;
     void runHousekeepingTick();
   }, 1500);
   timer = setInterval(() => {
@@ -233,6 +280,10 @@ export function startScheduler(): void {
 }
 
 export function stopScheduler(): void {
+  if (initialTimer) {
+    clearTimeout(initialTimer);
+    initialTimer = null;
+  }
   if (timer) {
     clearInterval(timer);
     timer = null;
