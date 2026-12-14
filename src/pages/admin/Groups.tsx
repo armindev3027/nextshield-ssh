@@ -14,6 +14,8 @@ export function AdminGroups() {
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<NodeGroup | null>(null);
+  const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<NodeGroup | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState(false);
   const [formData, setFormData] = useState<{ name: string; description: string; serverIds: number[] }>({
     name: '',
     description: '',
@@ -130,16 +132,10 @@ export function AdminGroups() {
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
-                          try {
-                            await deleteGroup(group.id);
-                            notify(lang === 'fa' ? 'گروه حذف شد.' : 'Node pool deleted.');
-                          } catch (err: any) {
-                            notify(err?.message || 'Delete failed', 'error');
-                          }
-                        }}
+                        onClick={() => setConfirmDeleteGroup(group)}
                         className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-rose-500 hover:bg-rose-500/10 transition-colors"
                         title={t('common.delete')}
+                        aria-label={t('common.delete')}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -194,7 +190,7 @@ export function AdminGroups() {
             </button>
             <button
               type="submit"
-              form="nexus-group-form"
+              form="nextshield-group-form"
               disabled={submitting}
               className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
             >
@@ -204,7 +200,7 @@ export function AdminGroups() {
           </div>
         }
       >
-        <form id="nexus-group-form" onSubmit={handleSubmit} className="space-y-4">
+        <form id="nextshield-group-form" onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
             <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('groups.name')}</label>
             <input
@@ -259,6 +255,54 @@ export function AdminGroups() {
             </div>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(confirmDeleteGroup)}
+        onClose={() => !deletingGroup && setConfirmDeleteGroup(null)}
+        title={t('common.delete')}
+        maxWidth="md"
+        footer={
+          confirmDeleteGroup ? (
+            <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingGroup}
+                onClick={() => setConfirmDeleteGroup(null)}
+                className="h-9.5 sm:h-9 px-4 sm:min-w-[100px] rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center justify-center"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={deletingGroup}
+                onClick={async () => {
+                  setDeletingGroup(true);
+                  try {
+                    await deleteGroup(confirmDeleteGroup.id);
+                    setConfirmDeleteGroup(null);
+                    notify(lang === 'fa' ? 'گروه حذف شد.' : 'Node pool deleted.');
+                  } catch (err: any) {
+                    notify(err?.message || (lang === 'fa' ? 'حذف گروه ناموفق بود.' : 'Delete failed'), 'error');
+                  } finally {
+                    setDeletingGroup(false);
+                  }
+                }}
+                className="h-9.5 sm:h-9 px-4 sm:min-w-[100px] rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center"
+              >
+                {t('common.delete')}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {confirmDeleteGroup && (
+          <p className="text-sm text-zinc-600 dark:text-zinc-300 leading-relaxed">
+            {lang === 'fa'
+              ? `آیا از حذف گروه «${confirmDeleteGroup.name}» مطمئن هستید؟ کاربران و نودهای عضو این گروه بدون گروه خواهند شد.`
+              : `Delete node pool "${confirmDeleteGroup.name}"? Assigned users and nodes will be detached from this pool.`}
+          </p>
+        )}
       </Modal>
     </div>
   );

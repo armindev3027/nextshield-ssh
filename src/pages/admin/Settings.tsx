@@ -3,7 +3,9 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
+import { Modal } from '../../components/ui/Modal';
 import { apiRequest } from '../../lib/api';
+import { copyToClipboard } from '../../lib/clipboard';
 import { formatDateTime } from '../../lib/format';
 import { ControlPlaneKeyInfo, KeyRotationResult } from '../../types';
 import {
@@ -21,6 +23,8 @@ import {
 } from 'lucide-react';
 
 type TabKey = 'general' | 'security' | 'announcements' | 'backup' | 'password';
+
+const MAX_BACKUP_BYTES = 5 * 1024 * 1024;
 
 const ACCENTS = [
   { name: 'Emerald', value: '#10b981', cls: 'bg-emerald-500' },
@@ -58,6 +62,7 @@ export function AdminSettings() {
   const [panelSubtitleFa, setPanelSubtitleFa] = useState(settings.panelSubtitleFa);
   const [primaryColor, setPrimaryColor] = useState(settings.primaryColor || '#10b981');
   const [defaultLanguage, setDefaultLanguage] = useState<'en' | 'fa'>(settings.defaultLanguage || 'fa');
+  const [defaultMaxConnections, setDefaultMaxConnections] = useState<number>(settings.defaultMaxConnections || 2);
   const [sshBanner, setSshBanner] = useState(settings.sshBanner || '');
 
   const [antiBrute, setAntiBrute] = useState(settings.securityAntiBruteforce !== false);
@@ -75,6 +80,11 @@ export function AdminSettings() {
   const [confirmPass, setConfirmPass] = useState('');
   const [controlKey, setControlKey] = useState<ControlPlaneKeyInfo | null>(null);
   const [confirmRotate, setConfirmRotate] = useState(false);
+  const [pendingBackup, setPendingBackup] = useState<{
+    fileName: string;
+    sizeBytes: number;
+    data: unknown;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -94,6 +104,7 @@ export function AdminSettings() {
     setPanelSubtitleFa(settings.panelSubtitleFa);
     setPrimaryColor(settings.primaryColor || '#10b981');
     setDefaultLanguage(settings.defaultLanguage || 'fa');
+    setDefaultMaxConnections(settings.defaultMaxConnections || 2);
     setSshBanner(settings.sshBanner || '');
     setAntiBrute(settings.securityAntiBruteforce !== false);
     setDisableRootPass(Boolean(settings.securityDisableRootPassword));
@@ -116,6 +127,7 @@ export function AdminSettings() {
         panelSubtitleFa,
         primaryColor,
         defaultLanguage,
+        defaultMaxConnections: Math.max(1, Math.min(50, Math.floor(Number(defaultMaxConnections) || 2))),
         sshBanner,
       });
       notify(lang === 'fa' ? 'تنظیمات عمومی ذخیره شد.' : 'General settings saved.');
@@ -215,7 +227,7 @@ export function AdminSettings() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `nexus-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `nextshield-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
       notify(lang === 'fa' ? 'فایل بکاپ دانلود شد.' : 'Backup downloaded.');
@@ -227,17 +239,54 @@ export function AdminSettings() {
   const handleRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setBusy(true);
     try {
+      if (file.size > MAX_BACKUP_BYTES) {
+        notify(
+          lang === 'fa'
+            ? 'حجم فایل بکاپ نباید بیشتر از ۵ مگابایت باشد.'
+            : 'Backup file exceeds the 5 MB limit.',
+          'error'
+        );
+        return;
+      }
       const text = await file.text();
       const parsed = JSON.parse(text);
-      await restoreBackup(parsed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(lang === 'fa' ? 'ساختار فایل بکاپ نامعتبر است.' : 'Invalid backup JSON structure.');
+      }
+      setPendingBackup({ fileName: file.name, sizeBytes: file.size, data: parsed });
+    } catch (err: any) {
+      notify(err?.message || (lang === 'fa' ? 'فایل بکاپ نامعتبر است.' : 'Invalid backup file'), 'error');
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingBackup) return;
+    setBusy(true);
+    try {
+      await restoreBackup(pendingBackup.data);
+      setPendingBackup(null);
       notify(lang === 'fa' ? 'بکاپ با موفقیت بازیابی شد.' : 'Database backup restored.');
     } catch (err: any) {
-      notify(err?.message || 'Invalid backup file', 'error');
+      notify(err?.message || (lang === 'fa' ? 'بازیابی بکاپ ناموفق بود.' : 'Backup restore failed'), 'error');
     } finally {
       setBusy(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleCopyText = async (text: string) => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      notify(t('common.copied'));
+    } else {
+      notify(
+        lang === 'fa'
+          ? 'کپی خودکار در این مرورگر پشتیبانی نشد؛ لطفاً دستی کپی کنید.'
+          : 'Clipboard access blocked; please copy manually.',
+        'error'
+      );
     }
   };
 
@@ -278,11 +327,17 @@ export function AdminSettings() {
         <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">{t('settings.subtitle')}</p>
       </div>
 
-      <div className="flex items-center gap-1 border-b border-zinc-200 dark:border-zinc-800 overflow-x-auto">
+      <div
+        role="tablist"
+        aria-label={t('settings.title')}
+        className="flex items-center gap-1 border-b border-zinc-200 dark:border-zinc-800 overflow-x-auto"
+      >
         {tabs.map(tab => (
           <button
             key={tab.key}
             type="button"
+            role="tab"
+            aria-selected={activeTab === tab.key}
             onClick={() => setActiveTab(tab.key)}
             className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
               activeTab === tab.key
@@ -300,22 +355,26 @@ export function AdminSettings() {
           <form onSubmit={handleSaveGeneral} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.nameEn')}</label>
+                <label htmlFor="settings-name-en" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.nameEn')}</label>
                 <input
+                  id="settings-name-en"
                   type="text"
                   dir="ltr"
                   value={panelName}
                   onChange={e => setPanelName(e.target.value)}
+                  placeholder="NextShield SSH"
                   className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.nameFa')}</label>
+                <label htmlFor="settings-name-fa" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.nameFa')}</label>
                 <input
+                  id="settings-name-fa"
                   type="text"
                   dir="rtl"
                   value={panelNameFa}
                   onChange={e => setPanelNameFa(e.target.value)}
+                  placeholder="نکست‌شیلد SSH"
                   className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 />
               </div>
@@ -323,22 +382,26 @@ export function AdminSettings() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.subtitleEn')}</label>
+                <label htmlFor="settings-subtitle-en" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.subtitleEn')}</label>
                 <input
+                  id="settings-subtitle-en"
                   type="text"
                   dir="ltr"
                   value={panelSubtitle}
                   onChange={e => setPanelSubtitle(e.target.value)}
+                  placeholder="Ubuntu SSH Tunnel & Node Control Plane"
                   className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.subtitleFa')}</label>
+                <label htmlFor="settings-subtitle-fa" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.subtitleFa')}</label>
                 <input
+                  id="settings-subtitle-fa"
                   type="text"
                   dir="rtl"
                   value={panelSubtitleFa}
                   onChange={e => setPanelSubtitleFa(e.target.value)}
+                  placeholder="پنل مدیریت متمرکز سرورها و تونل‌های SSH"
                   className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 />
               </div>
@@ -346,12 +409,14 @@ export function AdminSettings() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="space-y-2">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.primaryColor')}</label>
+                <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('settings.primaryColor')}</span>
                 <div className="flex items-center gap-2.5 pt-1">
                   {ACCENTS.map(c => (
                     <button
                       key={c.value}
                       type="button"
+                      aria-label={c.name}
+                      aria-pressed={primaryColor === c.value}
                       onClick={() => setPrimaryColor(c.value)}
                       className={`w-7 h-7 rounded-full ${c.cls} transition-transform ${
                         primaryColor === c.value ? 'ring-2 ring-offset-2 ring-zinc-500 dark:ring-offset-zinc-950 scale-110' : ''
@@ -362,8 +427,9 @@ export function AdminSettings() {
                 </div>
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.defaultLang')}</label>
+                <label htmlFor="settings-default-lang" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.defaultLang')}</label>
                 <select
+                  id="settings-default-lang"
                   value={defaultLanguage}
                   onChange={e => setDefaultLanguage(e.target.value as 'en' | 'fa')}
                   className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
@@ -374,15 +440,33 @@ export function AdminSettings() {
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.sshBanner')}</label>
-              <input
-                type="text"
-                dir="ltr"
-                value={sshBanner}
-                onChange={e => setSshBanner(e.target.value)}
-                className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label htmlFor="settings-default-max-conn" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                  {lang === 'fa' ? 'سقف اتصال پیش‌فرض کاربران' : 'Default Max Connections per User'}
+                </label>
+                <input
+                  id="settings-default-max-conn"
+                  type="number"
+                  min={1}
+                  max={50}
+                  dir="ltr"
+                  value={defaultMaxConnections}
+                  onChange={e => setDefaultMaxConnections(Number(e.target.value))}
+                  className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="settings-ssh-banner" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.sshBanner')}</label>
+                <input
+                  id="settings-ssh-banner"
+                  type="text"
+                  dir="ltr"
+                  value={sshBanner}
+                  onChange={e => setSshBanner(e.target.value)}
+                  className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
+                />
+              </div>
             </div>
 
             <div className="pt-2">
@@ -483,17 +567,16 @@ export function AdminSettings() {
               className="flex items-center gap-2 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
             >
               <code className="text-xs font-mono text-zinc-700 dark:text-zinc-300 flex-1 break-all select-all">
-                {controlKey?.publicKey || 'Loading Ed25519 public key...'}
+                {controlKey?.publicKey ||
+                  (lang === 'fa' ? 'در حال بارگذاری کلید عمومی Ed25519...' : 'Loading Ed25519 public key...')}
               </code>
               {controlKey && (
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(controlKey.publicKey);
-                    notify(t('common.copied'));
-                  }}
+                  onClick={() => void handleCopyText(controlKey.publicKey)}
                   className="w-8 h-8 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200 inline-flex items-center justify-center shrink-0 transition-colors"
                   title={t('common.copy')}
+                  aria-label={t('common.copy')}
                 >
                   <Copy className="w-3.5 h-3.5" />
                 </button>
@@ -597,8 +680,15 @@ export function AdminSettings() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await unbanIp(b.id);
-                              notify(lang === 'fa' ? 'مسدودیت IP برداشته شد.' : 'IP unbanned.');
+                              try {
+                                await unbanIp(b.id);
+                                notify(lang === 'fa' ? 'مسدودیت IP برداشته شد.' : 'IP unbanned.');
+                              } catch (err: any) {
+                                notify(
+                                  err?.message || (lang === 'fa' ? 'رفع مسدودیت ناموفق بود.' : 'Unban failed'),
+                                  'error'
+                                );
+                              }
                             }}
                             className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
                           >
@@ -656,15 +746,21 @@ export function AdminSettings() {
 
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-4 text-xs">
-                  {(['info', 'warning', 'danger'] as const).map(tp => (
-                    <label key={tp} className="inline-flex items-center gap-1.5 cursor-pointer capitalize">
+                  {(
+                    [
+                      { key: 'info' as const, en: 'Info', fa: 'اطلاع‌رسانی' },
+                      { key: 'warning' as const, en: 'Warning', fa: 'هشدار' },
+                      { key: 'danger' as const, en: 'Danger', fa: 'مهم / بحرانی' },
+                    ]
+                  ).map(tp => (
+                    <label key={tp.key} className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="radio"
-                        checked={annType === tp}
-                        onChange={() => setAnnType(tp)}
+                        checked={annType === tp.key}
+                        onChange={() => setAnnType(tp.key)}
                         className="text-emerald-600"
                       />
-                      <span>{tp}</span>
+                      <span>{lang === 'fa' ? tp.fa : tp.en}</span>
                     </label>
                   ))}
                 </div>
@@ -688,9 +784,17 @@ export function AdminSettings() {
                     <button
                       type="button"
                       onClick={async () => {
-                        await deleteAnnouncement(ann.id);
-                        notify(lang === 'fa' ? 'اعلان حذف شد.' : 'Announcement removed.');
+                        try {
+                          await deleteAnnouncement(ann.id);
+                          notify(lang === 'fa' ? 'اعلان حذف شد.' : 'Announcement removed.');
+                        } catch (err: any) {
+                          notify(
+                            err?.message || (lang === 'fa' ? 'حذف اعلان ناموفق بود.' : 'Failed to remove announcement'),
+                            'error'
+                          );
+                        }
                       }}
+                      aria-label={t('common.delete')}
                       className="p-1 text-zinc-400 hover:text-rose-500 transition-colors"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -701,7 +805,24 @@ export function AdminSettings() {
                   </p>
                 </div>
                 <div className="text-xs text-zinc-500 flex items-center justify-between pt-2 border-t border-zinc-200 dark:border-zinc-800">
-                  <span>{ann.type} · {ann.groupId === 'all' ? t('common.all') : `Pool #${ann.groupId}`}</span>
+                  <span>
+                    {ann.type === 'danger'
+                      ? lang === 'fa'
+                        ? 'مهم / بحرانی'
+                        : 'Danger'
+                      : ann.type === 'warning'
+                      ? lang === 'fa'
+                        ? 'هشدار'
+                        : 'Warning'
+                      : lang === 'fa'
+                      ? 'اطلاع‌رسانی'
+                      : 'Info'}{' '}
+                    ·{' '}
+                    {ann.groupId === 'all'
+                      ? t('common.all')
+                      : groups.find(g => String(g.id) === ann.groupId)?.name ||
+                        `${lang === 'fa' ? 'گروه' : 'Pool'} #${ann.groupId}`}
+                  </span>
                   <span className="tabular-nums">{formatDateTime(ann.createdAt, lang)}</span>
                 </div>
               </Card>
@@ -833,6 +954,48 @@ export function AdminSettings() {
           </Card>
         </div>
       )}
+
+      <Modal
+        isOpen={Boolean(pendingBackup)}
+        onClose={() => !busy && setPendingBackup(null)}
+        title={t('settings.restoreBtn')}
+        maxWidth="md"
+        footer={
+          pendingBackup ? (
+            <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setPendingBackup(null)}
+                className="h-9.5 sm:h-9 px-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center justify-center"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleConfirmRestore}
+                className="h-9.5 sm:h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center"
+              >
+                {t('common.confirm')}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
+        {pendingBackup && (
+          <div className="space-y-2 text-sm text-zinc-600 dark:text-zinc-300 leading-relaxed">
+            <p className="font-mono text-xs text-zinc-900 dark:text-zinc-100 break-all" dir="ltr">
+              {pendingBackup.fileName} ({(pendingBackup.sizeBytes / 1024).toFixed(1)} KB)
+            </p>
+            <p>
+              {lang === 'fa'
+                ? 'آیا از بازیابی این فایل بکاپ مطمئن هستید؟ اطلاعات فعلی کاربران، نودها، گروه‌ها و تنظیمات با داده‌های این بکاپ جایگزین می‌شوند.'
+                : 'Restore this backup snapshot? Current users, nodes, pools, and settings will be overwritten with the contents of this file.'}
+            </p>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { LanguageProvider } from './contexts/LanguageContext';
 import { ThemeProvider } from './contexts/ThemeContext';
@@ -8,26 +8,50 @@ import { Login } from './pages/Login';
 import { AdminLayout } from './components/layout/AdminLayout';
 import { ClientLayout } from './components/layout/ClientLayout';
 
-import { AdminDashboard } from './pages/admin/Dashboard';
-import { AdminMonitoring } from './pages/admin/Monitoring';
-import { AdminServers } from './pages/admin/Servers';
-import { AdminGroups } from './pages/admin/Groups';
-import { AdminClients } from './pages/admin/Clients';
-import { AdminSessions } from './pages/admin/Sessions';
-import { AdminLogs } from './pages/admin/Logs';
-import { AdminSettings } from './pages/admin/Settings';
-import { ClientDashboard } from './pages/client/Dashboard';
-import { PublicSub } from './pages/PublicSub';
+const AdminDashboard = lazy(() =>
+  import('./pages/admin/Dashboard').then(m => ({ default: m.AdminDashboard }))
+);
+const AdminMonitoring = lazy(() =>
+  import('./pages/admin/Monitoring').then(m => ({ default: m.AdminMonitoring }))
+);
+const AdminServers = lazy(() =>
+  import('./pages/admin/Servers').then(m => ({ default: m.AdminServers }))
+);
+const AdminGroups = lazy(() =>
+  import('./pages/admin/Groups').then(m => ({ default: m.AdminGroups }))
+);
+const AdminClients = lazy(() =>
+  import('./pages/admin/Clients').then(m => ({ default: m.AdminClients }))
+);
+const AdminSessions = lazy(() =>
+  import('./pages/admin/Sessions').then(m => ({ default: m.AdminSessions }))
+);
+const AdminLogs = lazy(() =>
+  import('./pages/admin/Logs').then(m => ({ default: m.AdminLogs }))
+);
+const AdminSettings = lazy(() =>
+  import('./pages/admin/Settings').then(m => ({ default: m.AdminSettings }))
+);
+const ClientDashboard = lazy(() =>
+  import('./pages/client/Dashboard').then(m => ({ default: m.ClientDashboard }))
+);
+const PublicSub = lazy(() =>
+  import('./pages/PublicSub').then(m => ({ default: m.PublicSub }))
+);
+
+function RouteFallback() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950">
+      <div className="w-6 h-6 rounded-full border-2 border-emerald-600 border-t-transparent animate-spin" />
+    </div>
+  );
+}
 
 function ProtectedRoute({ children, role }: { children: React.ReactNode; role: 'admin' | 'client' }) {
   const { currentUser, authLoading } = useApp();
 
   if (authLoading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950">
-        <div className="w-6 h-6 rounded-full border-2 border-emerald-600 border-t-transparent animate-spin" />
-      </div>
-    );
+    return <RouteFallback />;
   }
 
   if (!currentUser) return <Navigate to="/" replace />;
@@ -45,7 +69,8 @@ export default function App() {
         <AppProvider>
           <LanguageProvider>
             <BrowserRouter>
-              <Routes>
+              <Suspense fallback={<RouteFallback />}>
+                <Routes>
                 <Route path="/" element={<Login />} />
                 <Route path="/sub/:token" element={<PublicSub />} />
 
@@ -143,6 +168,7 @@ export default function App() {
 
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
+              </Suspense>
             </BrowserRouter>
           </LanguageProvider>
         </AppProvider>

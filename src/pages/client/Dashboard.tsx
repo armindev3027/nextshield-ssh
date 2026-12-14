@@ -3,9 +3,11 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Card, ProgressBar } from '../../components/ui/Card';
+import { copyToClipboard } from '../../lib/clipboard';
 import {
   buildSshUri,
   buildSubscriptionCard,
+  buildWebSocketPayload,
   formatBytes,
   formatDate,
   getDaysRemaining,
@@ -49,10 +51,18 @@ export function ClientDashboard() {
   const usedGb = Number((user.usedBytes / (1024 * 1024 * 1024)).toFixed(2));
   const quotaGb = Number((user.quotaBytes / (1024 * 1024 * 1024)).toFixed(1));
 
-  const copyText = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
+  const copyText = async (text: string, id: string, sensitive = false, toastMessage?: string) => {
+    if (sensitive && !isActive) {
+      notify(t('client.copyInactiveDenied'), 'error');
+      return;
+    }
+    const ok = await copyToClipboard(text);
+    if (!ok) {
+      notify(t('common.copyFailed'), 'error');
+      return;
+    }
     setCopiedId(id);
-    notify(t('common.copied'));
+    notify(toastMessage || t('common.copied'));
     setTimeout(() => setCopiedId(null), 1800);
   };
 
@@ -109,26 +119,31 @@ export function ClientDashboard() {
             <div>
               <h1 className="text-lg font-bold text-zinc-950 dark:text-zinc-50">{user.name}</h1>
               <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400 mt-1" dir="ltr">
-                {user.username} · {user.maxConnections} max devices · {user.groupName || 'Standard'}
+                {user.username} · {user.maxConnections} {t('client.maxDevices')} ·{' '}
+                {user.groupName || t('client.standardPool')}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-              <button
-                type="button"
-                onClick={() => copyText(buildSubscriptionCard(user, servers, lang), 'card')}
-                className="h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                {copiedId === 'card' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{t('client.copyCard')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => copyText(base64FeedUrl, 'feed')}
-                className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-              >
-                {copiedId === 'feed' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{t('client.base64Feed')}</span>
-              </button>
+              {isActive && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => copyText(buildSubscriptionCard(user, servers, lang), 'card', true)}
+                    className="h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                  >
+                    {copiedId === 'card' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{t('client.copyCard')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => copyText(base64FeedUrl, 'feed', true)}
+                    className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                  >
+                    {copiedId === 'feed' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{t('client.base64Feed')}</span>
+                  </button>
+                </>
+              )}
               <a
                 href={publicSubPageUrl}
                 target="_blank"
@@ -179,11 +194,12 @@ export function ClientDashboard() {
         ) : (
           servers.map(srv => {
             const sshCmd = `ssh -D 1080 -N -p ${srv.sshPort} ${user.username}@${srv.ip}`;
-            const sshUri = buildSshUri(user, srv);
-            const showQr = qrNodeId === srv.id;
+            const sshUri = isActive ? buildSshUri(user, srv) : '';
+            const wsPayload = isActive && srv.enableWs && srv.wsPort ? buildWebSocketPayload(srv.ip) : null;
+            const showQr = isActive && qrNodeId === srv.id;
 
             return (
-              <Card key={srv.id} className={`space-y-5 ${!isActive ? 'opacity-60 pointer-events-none' : ''}`}>
+              <Card key={srv.id} className={`space-y-5 ${!isActive ? 'opacity-60' : ''}`}>
                 <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-zinc-200 dark:border-zinc-800">
                   <div>
                     <h3 className="text-base font-semibold text-zinc-950 dark:text-zinc-50">
@@ -194,14 +210,16 @@ export function ClientDashboard() {
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setQrNodeId(showQr ? null : srv.id)}
-                    className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
-                  >
-                    <QrCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>{showQr ? t('client.hideQr') : t('client.showQr')}</span>
-                  </button>
+                  {isActive && (
+                    <button
+                      type="button"
+                      onClick={() => setQrNodeId(showQr ? null : srv.id)}
+                      className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors"
+                    >
+                      <QrCode className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>{showQr ? t('client.hideQr') : t('client.showQr')}</span>
+                    </button>
+                  )}
                 </div>
 
                 {/* Ports Grid */}
@@ -236,39 +254,79 @@ export function ClientDashboard() {
                   )}
                 </div>
 
-                {showQr && (
-                  <div className="flex justify-center p-4 bg-white rounded-xl border border-zinc-200 w-fit mx-auto">
-                    <QRCode value={sshUri} size={160} />
-                  </div>
+                {isActive && (
+                  <>
+                    {showQr && (
+                      <div className="flex justify-center p-4 bg-white rounded-xl border border-zinc-200 w-fit mx-auto">
+                        <QRCode value={sshUri} size={160} />
+                      </div>
+                    )}
+
+                    <div className="space-y-2.5">
+                      <div className="flex items-center gap-2 p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800" dir="ltr">
+                        <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 truncate flex-1">
+                          {sshUri}
+                        </code>
+                        <button
+                          type="button"
+                          aria-label={t('common.copy')}
+                          onClick={() => copyText(sshUri, `uri-${srv.id}`, true)}
+                          className="p-1.5 rounded bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 shrink-0"
+                        >
+                          {copiedId === `uri-${srv.id}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2 p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800" dir="ltr">
+                        <code className="text-xs font-mono text-zinc-700 dark:text-zinc-300 truncate flex-1">
+                          {sshCmd}
+                        </code>
+                        <button
+                          type="button"
+                          aria-label={t('sub.copyTerminal')}
+                          onClick={() => copyText(sshCmd, `cmd-${srv.id}`, true)}
+                          className="p-1.5 rounded bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 shrink-0"
+                        >
+                          {copiedId === `cmd-${srv.id}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+
+                      {wsPayload && (
+                        <div className="p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                              <span className="text-xs font-medium text-zinc-700 dark:text-zinc-200">
+                                {t('client.wsPayload')}
+                              </span>
+                              <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                {t('client.wsPayloadHint')}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              aria-label={t('client.copyWsPayload')}
+                              onClick={() => copyText(wsPayload, `ws-${srv.id}`, true, t('client.wsPayloadCopied'))}
+                              className="h-7 px-2.5 rounded-md bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200 inline-flex items-center gap-1 shrink-0"
+                            >
+                              {copiedId === `ws-${srv.id}` ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>{t('client.copyWsPayload')}</span>
+                            </button>
+                          </div>
+                          <code
+                            dir="ltr"
+                            className="block text-[11px] font-mono text-zinc-600 dark:text-zinc-300 break-all leading-relaxed select-all"
+                          >
+                            {wsPayload}
+                          </code>
+                        </div>
+                      )}
+                    </div>
+                  </>
                 )}
-
-                <div className="space-y-2.5">
-                  <div className="flex items-center gap-2 p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800" dir="ltr">
-                    <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 truncate flex-1">
-                      {sshUri}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => copyText(sshUri, `uri-${srv.id}`)}
-                      className="p-1.5 rounded bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 shrink-0"
-                    >
-                      {copiedId === `uri-${srv.id}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-2 p-2.5 rounded-lg bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800" dir="ltr">
-                    <code className="text-xs font-mono text-zinc-700 dark:text-zinc-300 truncate flex-1">
-                      {sshCmd}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => copyText(sshCmd, `cmd-${srv.id}`)}
-                      className="p-1.5 rounded bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 shrink-0"
-                    >
-                      {copiedId === `cmd-${srv.id}` ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    </button>
-                  </div>
-                </div>
               </Card>
             );
           })

@@ -56,12 +56,12 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
             type="button"
             onClick={onMenuClick}
             className="lg:hidden p-2 -ms-2 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors"
-            aria-label="Open menu"
+            aria-label={t('nav.openMenu')}
           >
             <Menu className="w-5 h-5" />
           </button>
         )}
-        <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm min-w-0">
+        <nav aria-label={t('nav.breadcrumb')} className="flex items-center gap-2 text-sm min-w-0">
           <span className="text-zinc-500 dark:text-zinc-400 hidden sm:inline whitespace-nowrap">
             {brandName}
           </span>
@@ -107,7 +107,8 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
           type="button"
           onClick={toggleTheme}
           className="h-9 w-9 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center shrink-0"
-          title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+          title={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
+          aria-label={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
         >
           {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
         </button>
@@ -115,6 +116,7 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
         <button
           type="button"
           onClick={() => setLang(lang === 'en' ? 'fa' : 'en')}
+          aria-label={t('common.switchLanguage')}
           className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
         >
           <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />

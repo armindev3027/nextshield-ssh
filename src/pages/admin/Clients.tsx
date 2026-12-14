@@ -6,6 +6,7 @@ import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
 import { BulkUserActionType, UserStatus, VpnUser } from '../../types';
+import { copyToClipboard } from '../../lib/clipboard';
 import {
   buildSshUri,
   buildSubscriptionCard,
@@ -124,6 +125,7 @@ export function AdminClients() {
   const [rotatingSub, setRotatingSub] = useState(false);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<VpnUser | null>(null);
   const [editingUser, setEditingUser] = useState<VpnUser | null>(null);
+  const [expiryDirty, setExpiryDirty] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [formData, setFormData] = useState({
@@ -203,6 +205,7 @@ export function AdminClients() {
 
   const openAddModal = () => {
     setEditingUser(null);
+    setExpiryDirty(false);
     setFormData({
       name: '',
       username: '',
@@ -220,7 +223,9 @@ export function AdminClients() {
 
   const openEditModal = (u: VpnUser) => {
     setEditingUser(u);
-    const daysLeft = u.expiresAt ? Math.max(1, getDaysRemaining(u.expiresAt) || u.expiryDays) : u.expiryDays;
+    setExpiryDirty(false);
+    const rem = getDaysRemaining(u.expiresAt);
+    const daysLeft = rem !== null ? Math.max(1, rem) : u.expiryDays;
     setFormData({
       name: u.name,
       username: u.username,
@@ -240,18 +245,20 @@ export function AdminClients() {
     e.preventDefault();
     setSubmitting(true);
     try {
-      const payload = {
+      const payload: Record<string, unknown> = {
         name: formData.name.trim(),
         username: formData.username.trim().toLowerCase(),
         password: formData.password.trim(),
         groupId: formData.groupId ? Number(formData.groupId) : null,
         quotaGb: Number(formData.quotaGb),
         expiryMode: formData.expiryMode,
-        expiryDays: Number(formData.expiryDays),
         maxConnections: Number(formData.maxConnections),
         enableUdpGw: formData.enableUdpGw,
         note: formData.note.trim(),
       };
+      if (!editingUser || expiryDirty) {
+        payload.expiryDays = Number(formData.expiryDays);
+      }
       if (editingUser) {
         await updateUser(editingUser.id, payload);
         notify(lang === 'fa' ? 'تغییرات کاربر ذخیره و روی نودها اعمال شد.' : 'User updated and synced.');
@@ -302,7 +309,7 @@ export function AdminClients() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `nexus-accounts-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `nextshield-accounts-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     notify(lang === 'fa' ? 'فایل CSV ذخیره شد.' : 'CSV exported.');
@@ -357,11 +364,27 @@ export function AdminClients() {
     return servers.filter(s => grp.serverIds.includes(s.id));
   };
 
+  const handleCopyText = async (text: string, successMsg?: string) => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      notify(successMsg || t('common.copied'));
+    } else {
+      notify(
+        lang === 'fa'
+          ? 'کپی خودکار در این مرورگر پشتیبانی نشد؛ لطفاً دستی کپی کنید.'
+          : 'Clipboard access blocked; please copy manually.',
+        'error'
+      );
+    }
+  };
+
   const handleCopyCard = (u: VpnUser) => {
     const assigned = getAssignedServers(u);
     const cardText = buildSubscriptionCard(u, assigned, lang);
-    navigator.clipboard.writeText(cardText);
-    notify(lang === 'fa' ? 'کارت اشتراک در کلیپ‌بورد کپی شد.' : 'Account card copied to clipboard.');
+    void handleCopyText(
+      cardText,
+      lang === 'fa' ? 'کارت اشتراک در کلیپ‌بورد کپی شد.' : 'Account card copied to clipboard.'
+    );
   };
 
   const filteredUsers = useMemo(() => {
@@ -906,7 +929,7 @@ export function AdminClients() {
             </button>
             <button
               type="submit"
-              form="nexus-user-form"
+              form="nextshield-user-form"
               disabled={submitting}
               className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
             >
@@ -916,7 +939,7 @@ export function AdminClients() {
           </div>
         }
       >
-        <form id="nexus-user-form" onSubmit={handleSaveUser} className="space-y-4">
+        <form id="nextshield-user-form" onSubmit={handleSaveUser} className="space-y-4">
           {!editingUser && (
             <div className="space-y-2 pb-1">
               <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
@@ -950,10 +973,11 @@ export function AdminClients() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              <label htmlFor="client-name" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                 {t('clients.name')}
               </label>
               <input
+                id="client-name"
                 required
                 type="text"
                 value={formData.name}
@@ -964,10 +988,11 @@ export function AdminClients() {
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              <label htmlFor="client-username" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                 {t('clients.username')}
               </label>
               <input
+                id="client-username"
                 required
                 disabled={Boolean(editingUser)}
                 type="text"
@@ -981,11 +1006,12 @@ export function AdminClients() {
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+            <label htmlFor="client-password" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
               {t('clients.password')}
             </label>
             <div className="flex flex-col sm:flex-row gap-2">
               <input
+                id="client-password"
                 type="text"
                 dir={formData.password ? 'ltr' : 'auto'}
                 value={formData.password}
@@ -1008,10 +1034,11 @@ export function AdminClients() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              <label htmlFor="client-group" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                 {t('clients.group')}
               </label>
               <select
+                id="client-group"
                 value={formData.groupId}
                 onChange={e => setFormData({ ...formData, groupId: e.target.value })}
                 className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
@@ -1026,14 +1053,19 @@ export function AdminClients() {
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              <label htmlFor="client-expiry-mode" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                 {t('clients.expiryMode')}
               </label>
               <select
+                id="client-expiry-mode"
                 value={formData.expiryMode}
-                onChange={e =>
-                  setFormData({ ...formData, expiryMode: e.target.value as 'fixed' | 'first_connect' })
-                }
+                onChange={e => {
+                  const nextMode = e.target.value as 'fixed' | 'first_connect';
+                  setFormData({ ...formData, expiryMode: nextMode });
+                  if (editingUser && nextMode !== editingUser.expiryMode && nextMode === 'fixed' && !editingUser.expiresAt) {
+                    setExpiryDirty(true);
+                  }
+                }}
                 className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
               >
                 <option value="fixed">{t('clients.expiryFixed')}</option>
@@ -1045,7 +1077,7 @@ export function AdminClients() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                <label htmlFor="client-quota" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
                   {t('clients.quota')}
                 </label>
                 <span className="text-[11px] text-zinc-400 whitespace-nowrap">
@@ -1053,6 +1085,7 @@ export function AdminClients() {
                 </span>
               </div>
               <input
+                id="client-quota"
                 required
                 min={0}
                 step="0.5"
@@ -1065,26 +1098,31 @@ export function AdminClients() {
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
+              <label htmlFor="client-expiry-days" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
                 {t('clients.expiresDays')}
               </label>
               <input
+                id="client-expiry-days"
                 required
                 min={1}
                 max={3650}
                 type="number"
                 dir="ltr"
                 value={formData.expiryDays}
-                onChange={e => setFormData({ ...formData, expiryDays: Number(e.target.value) })}
+                onChange={e => {
+                  setFormData({ ...formData, expiryDays: Number(e.target.value) });
+                  setExpiryDirty(true);
+                }}
                 className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
+              <label htmlFor="client-max-connections" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
                 {t('clients.connections')}
               </label>
               <input
+                id="client-max-connections"
                 required
                 min={1}
                 max={100}
@@ -1098,10 +1136,11 @@ export function AdminClients() {
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+            <label htmlFor="client-note" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
               {t('clients.note')}
             </label>
             <input
+              id="client-note"
               type="text"
               value={formData.note}
               onChange={e => setFormData({ ...formData, note: e.target.value })}
@@ -1154,8 +1193,10 @@ export function AdminClients() {
                 type="button"
                 onClick={() => {
                   const lines = bulkCreated.map(u => `${u.username}:${u.tunnelPassword}`).join('\n');
-                  navigator.clipboard.writeText(lines);
-                  notify(lang === 'fa' ? 'لیست همه اکانت‌ها کپی شد.' : 'All credentials copied.');
+                  void handleCopyText(
+                    lines,
+                    lang === 'fa' ? 'لیست همه اکانت‌ها کپی شد.' : 'All credentials copied.'
+                  );
                 }}
                 className="h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
               >
@@ -1174,7 +1215,7 @@ export function AdminClients() {
               </button>
               <button
                 type="submit"
-                form="nexus-bulk-form"
+                form="nextshield-bulk-form"
                 disabled={submitting}
                 className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
               >
@@ -1200,11 +1241,12 @@ export function AdminClients() {
             </div>
           </div>
         ) : (
-          <form id="nexus-bulk-form" onSubmit={handleBulkSubmit} className="space-y-4">
+          <form id="nextshield-bulk-form" onSubmit={handleBulkSubmit} className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkPrefix')}</label>
+                <label htmlFor="bulk-prefix" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkPrefix')}</label>
                 <input
+                  id="bulk-prefix"
                   required
                   type="text"
                   dir="ltr"
@@ -1214,8 +1256,9 @@ export function AdminClients() {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkCount')}</label>
+                <label htmlFor="bulk-count" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkCount')}</label>
                 <input
+                  id="bulk-count"
                   required
                   min={1}
                   max={50}
@@ -1230,8 +1273,9 @@ export function AdminClients() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.group')}</label>
+                <label htmlFor="bulk-group" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.group')}</label>
                 <select
+                  id="bulk-group"
                   value={bulkForm.groupId}
                   onChange={e => setBulkForm({ ...bulkForm, groupId: e.target.value })}
                   className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100"
@@ -1243,8 +1287,9 @@ export function AdminClients() {
                 </select>
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.expiryMode')}</label>
+                <label htmlFor="bulk-expiry-mode" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.expiryMode')}</label>
                 <select
+                  id="bulk-expiry-mode"
                   value={bulkForm.expiryMode}
                   onChange={e => setBulkForm({ ...bulkForm, expiryMode: e.target.value as 'fixed' | 'first_connect' })}
                   className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100"
@@ -1258,10 +1303,11 @@ export function AdminClients() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">{t('clients.quota')}</label>
+                  <label htmlFor="bulk-quota" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">{t('clients.quota')}</label>
                   <span className="text-[11px] text-zinc-400 whitespace-nowrap">{lang === 'fa' ? '۰ = نامحدود' : '0 = unlim.'}</span>
                 </div>
                 <input
+                  id="bulk-quota"
                   required
                   min={0}
                   type="number"
@@ -1272,8 +1318,9 @@ export function AdminClients() {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.expiresDays')}</label>
+                <label htmlFor="bulk-expiry-days" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.expiresDays')}</label>
                 <input
+                  id="bulk-expiry-days"
                   required
                   min={1}
                   type="number"
@@ -1284,8 +1331,9 @@ export function AdminClients() {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.connections')}</label>
+                <label htmlFor="bulk-max-connections" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.connections')}</label>
                 <input
+                  id="bulk-max-connections"
                   required
                   min={1}
                   type="number"
@@ -1296,6 +1344,16 @@ export function AdminClients() {
                 />
               </div>
             </div>
+
+            <label className="flex items-center gap-2.5 cursor-pointer pt-0.5">
+              <input
+                type="checkbox"
+                checked={bulkForm.enableUdpGw}
+                onChange={e => setBulkForm({ ...bulkForm, enableUdpGw: e.target.checked })}
+                className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
+              />
+              <span className="text-sm text-zinc-700 dark:text-zinc-300">{t('clients.udp')}</span>
+            </label>
           </form>
         )}
       </Modal>
@@ -1351,10 +1409,7 @@ export function AdminClients() {
                 </code>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(qrPublicUrl);
-                    notify(t('common.copied'));
-                  }}
+                  onClick={() => void handleCopyText(qrPublicUrl)}
                   aria-label={t('common.copy')}
                   title={t('common.copy')}
                   className="p-1.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
@@ -1377,10 +1432,7 @@ export function AdminClients() {
                 <span>{t('client.base64Feed')}</span>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(qrFeedUrl);
-                    notify(t('common.copied'));
-                  }}
+                  onClick={() => void handleCopyText(qrFeedUrl)}
                   className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium inline-flex items-center gap-1"
                 >
                   <Copy className="w-3 h-3" />
@@ -1412,10 +1464,7 @@ export function AdminClients() {
                         </code>
                         <button
                           type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(uri);
-                            notify(t('common.copied'));
-                          }}
+                          onClick={() => void handleCopyText(uri)}
                           aria-label={t('common.copy')}
                           title={t('common.copy')}
                           className="p-1.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"

@@ -29,9 +29,10 @@ import {
 
 export function AdminDashboard() {
   const { t, lang } = useLanguage();
-  const { overview, servers, exportBackup } = useApp();
+  const { overview, servers, settings, exportBackup } = useApp();
   const { notify } = useToast();
   const navigate = useNavigate();
+  const accentColor = settings.primaryColor || '#10b981';
 
   const handleQuickBackup = async () => {
     try {
@@ -40,7 +41,7 @@ export function AdminDashboard() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `nexus-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.download = `nextshield-backup-${new Date().toISOString().slice(0, 10)}.json`;
       a.click();
       URL.revokeObjectURL(url);
       notify(lang === 'fa' ? 'فایل بکاپ با موفقیت دانلود شد.' : 'Backup file downloaded.');
@@ -207,13 +208,29 @@ export function AdminDashboard() {
           </div>
 
           <div className="h-64 pt-4">
-            {chartData.length > 0 ? (
+            {servers.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center gap-3">
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  {lang === 'fa'
+                    ? 'هنوز هیچ سروری به کنترل‌پلین متصل نشده است.'
+                    : 'No Ubuntu nodes connected yet.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin/servers?action=new')}
+                  className="h-8.5 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t('dashboard.addNode')}</span>
+                </button>
+              </div>
+            ) : chartData.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={chartData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
                   <defs>
                     <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.25} />
-                      <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
+                      <stop offset="5%" stopColor={accentColor} stopOpacity={0.25} />
+                      <stop offset="95%" stopColor={accentColor} stopOpacity={0} />
                     </linearGradient>
                     <linearGradient id="ramGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#3b82f6" stopOpacity={0.2} />
@@ -232,7 +249,7 @@ export function AdminDashboard() {
                       color: '#fafafa',
                     }}
                   />
-                  <Area type="monotone" dataKey="cpu" name="CPU %" stroke="#10b981" fill="url(#cpuGrad)" strokeWidth={2} />
+                  <Area type="monotone" dataKey="cpu" name="CPU %" stroke={accentColor} fill="url(#cpuGrad)" strokeWidth={2} />
                   <Area type="monotone" dataKey="ram" name="RAM %" stroke="#3b82f6" fill="url(#ramGrad)" strokeWidth={2} />
                 </AreaChart>
               </ResponsiveContainer>
@@ -258,7 +275,22 @@ export function AdminDashboard() {
             </button>
           </div>
           <div className="divide-y divide-zinc-200 dark:divide-zinc-800 mt-1 flex-1">
-            {servers.slice(0, 4).map(srv => (
+            {servers.length === 0 ? (
+              <div className="py-12 text-center space-y-2.5">
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  {lang === 'fa' ? 'اولین نود اوبونتوی خود را اضافه کنید.' : 'Add or deploy your first Ubuntu node.'}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => navigate('/admin/servers?action=new')}
+                  className="h-8 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t('dashboard.addNode')}</span>
+                </button>
+              </div>
+            ) : (
+              servers.slice(0, 4).map(srv => (
               <div key={srv.id} className="py-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-sm">
                   <div className="min-w-0">
@@ -282,7 +314,8 @@ export function AdminDashboard() {
                   <ProgressBar label="RAM" value={srv.ramUsage} max={100} unit="%" secondaryLabel={`${srv.ramUsage.toFixed(0)}%`} />
                 </div>
               </div>
-            ))}
+              ))
+            )}
           </div>
         </Card>
       </div>

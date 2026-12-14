@@ -25,7 +25,7 @@ export function AdminLogs() {
   }, [logs, levelFilter, search]);
 
   return (
-    <div className="space-y-5 flex flex-col h-[calc(100vh-8.5rem)]">
+    <div className="space-y-5 flex flex-col min-h-[420px] lg:h-[calc(100vh-8.5rem)]">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 shrink-0">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50">
@@ -41,7 +41,7 @@ export function AdminLogs() {
               await clearLogs();
               notify(lang === 'fa' ? 'گزارش‌ها پاک شدند.' : 'Logs cleared.');
             } catch (err: any) {
-              notify(err?.message || 'Error', 'error');
+              notify(err?.message || (lang === 'fa' ? 'خطا در پاک کردن گزارش‌ها.' : 'Failed to clear logs.'), 'error');
             }
           }}
           className="h-9 px-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600 dark:text-rose-400 text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
@@ -87,12 +87,16 @@ export function AdminLogs() {
       >
         <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between text-zinc-400">
           <span>system.audit.stream</span>
-          <span className="tabular-nums">{filtered.length} entries</span>
+          <span className="tabular-nums" dir={lang === 'fa' ? 'rtl' : 'ltr'}>
+            {filtered.length} {lang === 'fa' ? 'رکورد' : 'entries'}
+          </span>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-1.5">
           {filtered.length === 0 ? (
-            <p className="text-zinc-500 py-8 text-center">No log records match your filter.</p>
+            <p className="text-zinc-500 py-8 text-center" dir={lang === 'fa' ? 'rtl' : 'ltr'}>
+              {lang === 'fa' ? 'هیچ گزارشی مطابق فیلتر شما یافت نشد.' : 'No log records match your filter.'}
+            </p>
           ) : (
             filtered.map(log => (
               <div key={log.id} className="flex items-start gap-3 leading-relaxed">

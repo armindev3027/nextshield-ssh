@@ -1,5 +1,7 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import { CheckCircle2, AlertTriangle, XCircle, X } from 'lucide-react';
+import { getActiveUiLang } from '../lib/errors';
+import { translations } from '../translations';
 
 export type ToastType = 'success' | 'error' | 'info';
 
@@ -30,8 +32,11 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     }, 3800);
   }, []);
 
+  const value = useMemo(() => ({ notify }), [notify]);
+  const dismissLabel = translations[getActiveUiLang()]['common.dismiss'] || 'Dismiss';
+
   return (
-    <ToastContext.Provider value={{ notify }}>
+    <ToastContext.Provider value={value}>
       {children}
       <div
         aria-live="polite"
@@ -56,7 +61,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={() => dismiss(item.id)}
               className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 transition-colors p-0.5"
-              aria-label="Dismiss"
+              aria-label={dismissLabel}
             >
               <X className="w-3.5 h-3.5" />
             </button>

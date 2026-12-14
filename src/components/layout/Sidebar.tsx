@@ -76,7 +76,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
               type="button"
               onClick={onClose}
               className="lg:hidden p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-              aria-label="Close sidebar"
+              aria-label={t('nav.closeMenu')}
             >
               <X className="w-4 h-4" />
             </button>
@@ -112,7 +112,7 @@ export function Sidebar({ isOpen, onClose }: SidebarProps) {
         <div className="p-3 border-t border-zinc-200 dark:border-zinc-800 shrink-0 space-y-2">
           <div className="px-3 py-1.5 flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
             <span className="font-mono truncate">{currentUser?.username || 'admin'}</span>
-            <span>{lang === 'fa' ? 'مدیر سیستم' : 'Admin'}</span>
+            <span>{t('common.adminRole')}</span>
           </div>
           <button
             type="button"

@@ -25,7 +25,7 @@ export function AdminSessions() {
       await refreshSessions();
       notify(lang === 'fa' ? 'لیست نشست‌های زنده بروزرسانی شد.' : 'Live sessions synced.');
     } catch (err: any) {
-      notify(err?.message || 'Refresh failed', 'error');
+      notify(err?.message || (lang === 'fa' ? 'بروزرسانی نشست‌ها ناموفق بود.' : 'Refresh failed'), 'error');
     } finally {
       setRefreshing(false);
     }
@@ -36,7 +36,7 @@ export function AdminSessions() {
       await disconnectSession(sessionId);
       notify(lang === 'fa' ? 'اتصال کاربر با موفقیت قطع شد.' : 'Session terminated.');
     } catch (err: any) {
-      notify(err?.message || 'Could not kill session', 'error');
+      notify(err?.message || (lang === 'fa' ? 'قطع نشست ناموفق بود.' : 'Could not kill session'), 'error');
     }
   };
 

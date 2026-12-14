@@ -49,9 +49,21 @@ export function getDaysRemaining(expiresAt: string | null | undefined): number |
   return Math.ceil(diff / (24 * 60 * 60 * 1000));
 }
 
-export function buildSshUri(user: Pick<VpnUser, 'username' | 'tunnelPassword'>, server: Server): string {
+export function buildSshUri(
+  user: Pick<VpnUser, 'username' | 'tunnelPassword'>,
+  server: Pick<Server, 'ip' | 'sshPort' | 'name'>
+): string {
   const pass = user.tunnelPassword || '';
-  return `ssh://${encodeURIComponent(user.username)}:${encodeURIComponent(pass)}@${server.ip}:${server.sshPort}#${encodeURIComponent(server.name)}`;
+  const rawIp = server.ip.trim();
+  const host =
+    rawIp.includes(':') && !(rawIp.startsWith('[') && rawIp.endsWith(']'))
+      ? `[${rawIp}]`
+      : rawIp;
+  return `ssh://${encodeURIComponent(user.username)}:${encodeURIComponent(pass)}@${host}:${server.sshPort}#${encodeURIComponent(server.name)}`;
+}
+
+export function buildWebSocketPayload(host: string): string {
+  return `GET / HTTP/1.1[crlf]Host: ${host}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]`;
 }
 
 export function buildSubscriptionCard(

@@ -104,7 +104,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `nexus-backup-${new Date().toISOString().slice(0, 10)}.json`;
+            a.download = `nextshield-backup-${new Date().toISOString().slice(0, 10)}.json`;
             a.click();
             URL.revokeObjectURL(url);
             notify(lang === 'fa' ? 'فایل بکاپ دانلود شد' : 'Backup downloaded', 'success');

@@ -3,7 +3,7 @@ import { useLanguage } from '../contexts/LanguageContext';
 import { useTheme } from '../contexts/ThemeContext';
 import { useApp } from '../contexts/AppContext';
 import { useNavigate } from 'react-router-dom';
-import { Shield, Lock, User as UserIcon, Moon, Sun, Globe, ArrowRight, KeyRound } from 'lucide-react';
+import { Shield, Lock, User as UserIcon, Moon, Sun, Globe, ArrowRight, KeyRound, AlertTriangle } from 'lucide-react';
 import heroBackdrop from '../assets/images/nexus_network_mesh_1796664315828.jpg';
 
 export function Login() {
@@ -20,6 +20,10 @@ export function Login() {
   const [imgFailed, setImgFailed] = useState(false);
 
   const isBootstrap = Boolean(authStatus?.needsBootstrap);
+  const isInsecureHttp =
+    typeof window !== 'undefined' &&
+    window.location.protocol === 'http:' &&
+    !['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
 
   useEffect(() => {
     if (currentUser) {
@@ -101,6 +105,7 @@ export function Login() {
               type="button"
               onClick={() => setLang(lang === 'en' ? 'fa' : 'en')}
               className="h-8 px-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors inline-flex items-center gap-1.5"
+              aria-label={t('common.switchLanguage')}
             >
               <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
               <span>{lang === 'en' ? 'فارسی' : 'EN'}</span>
@@ -109,7 +114,8 @@ export function Login() {
               type="button"
               onClick={toggleTheme}
               className="h-8 w-8 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-900 transition-colors inline-flex items-center justify-center"
-              title={theme === 'dark' ? 'Light Mode' : 'Dark Mode'}
+              title={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
+              aria-label={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
             >
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -135,6 +141,21 @@ export function Login() {
                 </p>
               </div>
 
+              {isInsecureHttp && (
+                <div
+                  role="alert"
+                  className="mb-5 p-3.5 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300 flex items-start gap-2.5 text-xs leading-relaxed"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-amber-900 dark:text-amber-200">
+                      {t('login.httpWarningTitle')}
+                    </p>
+                    <p>{t('login.httpWarningDesc')}</p>
+                  </div>
+                </div>
+              )}
+
               <form onSubmit={handleSubmit} className="space-y-4">
                 {error && (
                   <div className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400 text-sm">
@@ -143,12 +164,13 @@ export function Login() {
                 )}
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                  <label htmlFor="login-username" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                     {t('auth.username')}
                   </label>
                   <div className="relative">
                     <UserIcon className="w-4 h-4 text-zinc-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" />
                     <input
+                      id="login-username"
                       type="text"
                       value={username}
                       onChange={e => setUsername(e.target.value)}
@@ -164,12 +186,13 @@ export function Login() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                  <label htmlFor="login-password" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                     {t('auth.password')}
                   </label>
                   <div className="relative">
                     <Lock className="w-4 h-4 text-zinc-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" />
                     <input
+                      id="login-password"
                       type="password"
                       value={password}
                       onChange={e => setPassword(e.target.value)}
@@ -187,12 +210,13 @@ export function Login() {
 
                 {isBootstrap && (
                   <div className="space-y-1.5">
-                    <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                    <label htmlFor="login-confirm-password" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                       {t('auth.confirmPassword')}
                     </label>
                     <div className="relative">
                       <KeyRound className="w-4 h-4 text-zinc-400 absolute top-1/2 -translate-y-1/2 start-3.5 pointer-events-none" />
                       <input
+                        id="login-confirm-password"
                         type="password"
                         value={confirmPassword}
                         onChange={e => setConfirmPassword(e.target.value)}
@@ -232,7 +256,11 @@ export function Login() {
         {!imgFailed ? (
           <img
             src={heroBackdrop}
-            alt="Precision anodized server fins and optical fiber architecture"
+            alt={
+              lang === 'fa'
+                ? 'معماری سرور و زیرساخت شبکه نکست‌شیلد SSH'
+                : 'NextShield SSH precision server and optical fiber infrastructure'
+            }
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
             className="absolute inset-0 w-full h-full object-cover opacity-80"

@@ -244,6 +244,7 @@ export interface PublicSubscriptionPayload {
     panelSubtitle: string;
     panelNameFa: string;
     panelSubtitleFa: string;
+    primaryColor?: string;
   };
   username: string;
   name: string;

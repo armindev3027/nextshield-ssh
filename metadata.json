@@ -1,6 +1,0 @@
-{
-  "name": "Nexus Connect",
-  "description": "Centralized SSH server and tunnel management system with separate admin and client portals.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

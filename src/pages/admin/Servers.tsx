@@ -4,6 +4,7 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { apiRequest } from '../../lib/api';
+import { copyToClipboard } from '../../lib/clipboard';
 import { localizeApiError } from '../../lib/errors';
 import { Card, ProgressBar } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
@@ -34,6 +35,7 @@ import {
   Clock,
   CheckCircle2,
   Radio,
+  ChevronDown,
 } from 'lucide-react';
 
 const PROTOCOL_DEFS = [
@@ -111,6 +113,7 @@ export function AdminServers() {
     udpgwPort: 7300,
   });
   const [directDeploying, setDirectDeploying] = useState(false);
+  const [showDirectAdvancedPorts, setShowDirectAdvancedPorts] = useState(false);
 
   const [formData, setFormData] = useState({
     name: '',
@@ -223,6 +226,7 @@ export function AdminServers() {
       stunnelPort: 444,
       udpgwPort: 7300,
     });
+    setShowDirectAdvancedPorts(false);
     setAutoJoinOpen(true);
     void loadControlKey();
   };
@@ -462,6 +466,20 @@ export function AdminServers() {
     }
   };
 
+  const handleCopyText = async (text: string) => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      notify(t('common.copied'));
+    } else {
+      notify(
+        lang === 'fa'
+          ? 'کپی خودکار در این مرورگر پشتیبانی نشد؛ لطفاً دستی کپی کنید.'
+          : 'Clipboard access blocked; please copy manually.',
+        'error'
+      );
+    }
+  };
+
   const formatAuthBadge = (srv: Server) => {
     if (srv.mode === 'local') return lang === 'fa' ? 'سرور محلی اوبونتو' : 'Local Ubuntu';
     if (srv.authType === 'managed_key') return lang === 'fa' ? 'کلید Ed25519 پنل' : 'Managed Ed25519';
@@ -521,8 +539,43 @@ export function AdminServers() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-        {servers.map(srv => (
+      {servers.length === 0 ? (
+        <Card className="py-12 text-center space-y-4">
+          <div className="w-11 h-11 rounded-full bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 flex items-center justify-center mx-auto text-zinc-500">
+            <ServerIcon className="w-5 h-5" />
+          </div>
+          <div className="space-y-1 max-w-md mx-auto">
+            <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+              {lang === 'fa' ? 'هنوز هیچ نودی به پنل متصل نشده است.' : 'No Ubuntu nodes connected yet.'}
+            </p>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+              {lang === 'fa'
+                ? 'با اتصال یک‌دستوری یا نصب مستقیم SSH اولین سرور اوبونتوی خود را اضافه کنید تا کاربران و پروتکل‌ها روی آن همگام شوند.'
+                : 'Use 1-Command Auto-Join, Direct SSH Auto-Deploy, or add a node manually to begin provisioning tunnels.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            <button
+              type="button"
+              onClick={openAutoJoin}
+              className="h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              <span>{t('servers.installCmd')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={openAdd}
+              className="h-9 px-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{t('servers.addManual')}</span>
+            </button>
+          </div>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+          {servers.map(srv => (
           <Card key={srv.id} className="space-y-5">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="flex items-start gap-3 min-w-0">
@@ -719,8 +772,9 @@ export function AdminServers() {
               </div>
             </div>
           </Card>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
 
       {/* Zero-Friction Onboarding Modal: Tab 1 (Live 1-Command Auto-Join) + Tab 2 (Direct SSH Auto-Deploy) */}
       <Modal
@@ -745,7 +799,7 @@ export function AdminServers() {
               </button>
               <button
                 type="submit"
-                form="nexus-direct-ssh-form"
+                form="nextshield-direct-ssh-form"
                 disabled={directDeploying}
                 className="h-9.5 sm:h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
@@ -788,7 +842,7 @@ export function AdminServers() {
               </button>
               <button
                 type="submit"
-                form="nexus-autojoin-form"
+                form="nextshield-autojoin-form"
                 disabled={enrollLoading}
                 className="h-9.5 sm:h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
               >
@@ -828,7 +882,7 @@ export function AdminServers() {
 
           {onboardingTab === 'auto_join' ? (
             !enrollResult ? (
-              <form id="nexus-autojoin-form" onSubmit={handleGenerateEnrollToken} className="space-y-4">
+              <form id="nextshield-autojoin-form" onSubmit={handleGenerateEnrollToken} className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('servers.name')}</label>
@@ -888,7 +942,36 @@ export function AdminServers() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                <div className="space-y-2">
+            <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              {t('servers.protocols')}
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {(
+                [
+                  { key: 'enableDropbear' as const, label: 'Dropbear' },
+                  { key: 'enableWs' as const, label: 'WebSocket' },
+                  { key: 'enableStunnel' as const, label: 'Stunnel TLS' },
+                  { key: 'enableUdpGw' as const, label: 'UDPGW' },
+                ]
+              ).map(toggle => (
+                <label
+                  key={toggle.key}
+                  className="flex items-center gap-2 px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/60 cursor-pointer text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                >
+                  <input
+                    type="checkbox"
+                    checked={formData[toggle.key]}
+                    onChange={e => setFormData({ ...formData, [toggle.key]: e.target.checked })}
+                    className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>{toggle.label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                   {[
                     { key: 'sshPort' as const, label: 'SSH' },
                     { key: 'dropbearPort' as const, label: 'Dropbear' },
@@ -982,10 +1065,7 @@ export function AdminServers() {
                   </code>
                   <button
                     type="button"
-                    onClick={() => {
-                      navigator.clipboard.writeText(enrollResult.command);
-                      notify(t('common.copied'));
-                    }}
+                    onClick={() => void handleCopyText(enrollResult.command)}
                     className="w-9 h-9 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center shrink-0 transition-colors"
                     title={t('common.copy')}
                     aria-label={t('common.copy')}
@@ -997,7 +1077,7 @@ export function AdminServers() {
             )
           ) : (
             /* Tab 2: Direct SSH Auto-Deploy (No Terminal Needed) */
-            <form id="nexus-direct-ssh-form" onSubmit={handleDirectSshBootstrap} className="space-y-4">
+            <form id="nextshield-direct-ssh-form" onSubmit={handleDirectSshBootstrap} className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('servers.name')}</label>
@@ -1045,13 +1125,14 @@ export function AdminServers() {
                     type="number"
                     dir="ltr"
                     value={directSshForm.sshPort}
-                    onChange={e =>
-                      setDirectSshForm({
-                        ...directSshForm,
-                        sshPort: Number(e.target.value),
-                        targetSshPort: Number(e.target.value),
-                      })
-                    }
+                    onChange={e => {
+                      const nextPort = Number(e.target.value);
+                      setDirectSshForm(prev => ({
+                        ...prev,
+                        sshPort: nextPort,
+                        targetSshPort: prev.targetSshPort === prev.sshPort ? nextPort : prev.targetSshPort,
+                      }));
+                    }}
                     className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums"
                   />
                 </div>
@@ -1130,6 +1211,60 @@ export function AdminServers() {
                 </div>
               </div>
 
+              <div className="rounded-lg border border-zinc-200 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setShowDirectAdvancedPorts(v => !v)}
+                  aria-expanded={showDirectAdvancedPorts}
+                  className="w-full flex items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-50 dark:hover:bg-zinc-900/60 rounded-lg transition-colors"
+                >
+                  <span>
+                    {lang === 'fa'
+                      ? 'پورت‌های پیشرفته سرویس‌ها (اختیاری)'
+                      : 'Advanced Ports (Optional)'}
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 text-zinc-400 transition-transform ${
+                      showDirectAdvancedPorts ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+                {showDirectAdvancedPorts && (
+                  <div className="px-3.5 pb-3.5 pt-2 border-t border-zinc-200 dark:border-zinc-800 grid grid-cols-2 sm:grid-cols-5 gap-3">
+                    {(
+                      [
+                        { key: 'targetSshPort' as const, label: lang === 'fa' ? 'SSH مقصد' : 'Target SSH' },
+                        { key: 'dropbearPort' as const, label: 'Dropbear' },
+                        { key: 'wsPort' as const, label: 'WebSocket' },
+                        { key: 'stunnelPort' as const, label: 'Stunnel TLS' },
+                        { key: 'udpgwPort' as const, label: 'UDPGW' },
+                      ]
+                    ).map(p => (
+                      <div key={p.key} className="space-y-1">
+                        <label
+                          htmlFor={`direct-${p.key}`}
+                          className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block"
+                        >
+                          {p.label}
+                        </label>
+                        <input
+                          id={`direct-${p.key}`}
+                          type="number"
+                          min={1}
+                          max={65535}
+                          dir="ltr"
+                          value={directSshForm[p.key]}
+                          onChange={e =>
+                            setDirectSshForm({ ...directSshForm, [p.key]: Number(e.target.value) })
+                          }
+                          className="w-full h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 text-sm font-mono tabular-nums"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-3 text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
                 {lang === 'fa'
                   ? 'پنل یک‌بار از طریق SSH متصل می‌شود، کلید عمومی Ed25519 خود را نصب می‌کند، تمام سرویس‌های تونل (Dropbear, WS, Stunnel, UDPGW, BBR) را راه‌اندازی می‌کند و بدون ذخیره رمز عبور، نود را به حالت کلید مدیریت‌شده تبدیل می‌کند.'
@@ -1157,7 +1292,7 @@ export function AdminServers() {
             </button>
             <button
               type="submit"
-              form="nexus-node-form"
+              form="nextshield-node-form"
               disabled={busyAction === 'save'}
               className="h-9.5 sm:h-9 px-5 sm:min-w-[132px] rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-medium inline-flex items-center justify-center gap-1.5"
             >
@@ -1167,7 +1302,7 @@ export function AdminServers() {
           </div>
         }
       >
-        <form id="nexus-node-form" onSubmit={handleSaveServer} className="space-y-4">
+        <form id="nextshield-node-form" onSubmit={handleSaveServer} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('servers.name')}</label>
@@ -1268,10 +1403,7 @@ export function AdminServers() {
                     {controlKey && (
                       <button
                         type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(controlKey.publicKey);
-                          notify(t('common.copied'));
-                        }}
+                        onClick={() => void handleCopyText(controlKey.publicKey)}
                         className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline inline-flex items-center gap-1"
                       >
                         <Copy className="w-3 h-3" />
@@ -1283,7 +1415,8 @@ export function AdminServers() {
                     dir="ltr"
                     className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-3 py-2 text-[11px] font-mono text-zinc-600 dark:text-zinc-300 break-all select-all"
                   >
-                    {controlKey?.publicKey || 'Loading Ed25519 key...'}
+                    {controlKey?.publicKey ||
+                      (lang === 'fa' ? 'در حال بارگذاری کلید Ed25519...' : 'Loading Ed25519 key...')}
                   </div>
                 </div>
               ) : (
@@ -1362,6 +1495,35 @@ export function AdminServers() {
             </div>
           )}
 
+          <div className="space-y-2">
+            <span className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+              {t('servers.protocols')}
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {(
+                [
+                  { key: 'enableDropbear' as const, label: 'Dropbear' },
+                  { key: 'enableWs' as const, label: 'WebSocket' },
+                  { key: 'enableStunnel' as const, label: 'Stunnel TLS' },
+                  { key: 'enableUdpGw' as const, label: 'UDPGW' },
+                ]
+              ).map(toggle => (
+                <label
+                  key={toggle.key}
+                  className="flex items-center gap-2 px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/60 cursor-pointer text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                >
+                  <input
+                    type="checkbox"
+                    checked={formData[toggle.key]}
+                    onChange={e => setFormData({ ...formData, [toggle.key]: e.target.checked })}
+                    className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>{toggle.label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="space-y-1">
               <label className="text-xs font-medium text-zinc-700 dark:text-zinc-300">SSH</label>
@@ -1422,7 +1584,11 @@ export function AdminServers() {
               dir="ltr"
               value={formData.customConfig}
               onChange={e => setFormData({ ...formData, customConfig: e.target.value })}
-              placeholder="Optional fallback URI or client payload"
+              placeholder={
+                lang === 'fa'
+                  ? 'لینک یا کانفیگ پشتیبان اختیاری برای کلاینت'
+                  : 'Optional fallback URI or client payload'
+              }
               className="w-full bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg p-3 text-xs font-mono text-zinc-900 dark:text-zinc-100"
             />
           </div>
@@ -1499,7 +1665,17 @@ export function AdminServers() {
                           isActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-zinc-500'
                         }`}
                       >
-                        {isActive ? t('common.active') : state}
+                        {isActive
+                          ? t('common.active')
+                          : state === 'inactive'
+                          ? lang === 'fa'
+                            ? 'غیرفعال'
+                            : 'Inactive'
+                          : state === 'not-installed'
+                          ? lang === 'fa'
+                            ? 'نصب نشده'
+                            : 'Not installed'
+                          : state}
                       </span>
                     </div>
                     <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
@@ -1604,9 +1780,13 @@ export function AdminServers() {
               className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-950 text-zinc-200 p-4 font-mono text-xs h-72 overflow-y-auto space-y-1.5 leading-relaxed"
             >
               {logsLoading ? (
-                <p className="text-zinc-500">Reading journalctl...</p>
+                <p className="text-zinc-500" dir={lang === 'fa' ? 'rtl' : 'ltr'}>
+                  {lang === 'fa' ? 'در حال خواندن journalctl...' : 'Reading journalctl...'}
+                </p>
               ) : logLines.length === 0 ? (
-                <p className="text-zinc-500">No service log entries returned.</p>
+                <p className="text-zinc-500" dir={lang === 'fa' ? 'rtl' : 'ltr'}>
+                  {lang === 'fa' ? 'هیچ لاگی برای این سرویس یافت نشد.' : 'No service log entries returned.'}
+                </p>
               ) : (
                 logLines.map((line, i) => (
                   <div key={i} className="break-all text-emerald-400/90">

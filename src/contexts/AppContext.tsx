@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   Announcement,
   AppLog,
@@ -17,9 +17,9 @@ import {
 import { apiRequest, setAuthToken, setUnauthorizedHandler } from '../lib/api';
 
 const DEFAULT_SETTINGS: AppSettings = {
-  panelName: 'Nexus Connect',
+  panelName: 'NextShield SSH',
   panelSubtitle: 'Ubuntu SSH Tunnel & Node Control Plane',
-  panelNameFa: 'نکسوس کانکت',
+  panelNameFa: 'نکست‌شیلد SSH',
   panelSubtitleFa: 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
   primaryColor: '#10b981',
   defaultLanguage: 'fa',
@@ -86,7 +86,7 @@ interface AppContextType {
   updateGroup: (id: number, payload: { name: string; description: string; serverIds: number[] }) => Promise<void>;
   deleteGroup: (id: number) => Promise<void>;
 
-  refreshSessions: () => Promise<void>;
+  refreshSessions: (forceRefresh?: boolean) => Promise<void>;
   disconnectSession: (sessionId: string) => Promise<void>;
 
   clearLogs: () => Promise<void>;
@@ -160,6 +160,27 @@ const ACCENT_PALETTES: Record<string, Record<string, string>> = {
   },
 };
 
+export function applyPrimaryPalette(primaryColor?: string): void {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const keys = [
+    '--primary-50', '--primary-100', '--primary-200', '--primary-300',
+    '--primary-400', '--primary-500', '--primary-600', '--primary-700',
+    '--primary-800', '--primary-900', '--primary-950',
+  ];
+  for (const k of keys) root.style.removeProperty(k);
+  const color = (primaryColor || '#10b981').trim();
+  const palette = ACCENT_PALETTES[color];
+  if (palette) {
+    for (const [k, v] of Object.entries(palette)) {
+      root.style.setProperty(k, v);
+    }
+  } else if (/^#[0-9a-fA-F]{6}$/.test(color)) {
+    root.style.setProperty('--primary-500', color);
+    root.style.setProperty('--primary-600', color);
+  }
+}
+
 export function AppProvider({ children }: { children: React.ReactNode }) {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -187,19 +208,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Sync dynamic primary accent color variables cleanly
   useEffect(() => {
-    const root = document.documentElement;
-    const keys = [
-      '--primary-50', '--primary-100', '--primary-200', '--primary-300',
-      '--primary-400', '--primary-500', '--primary-600', '--primary-700',
-      '--primary-800', '--primary-900', '--primary-950',
-    ];
-    for (const k of keys) root.style.removeProperty(k);
-    const palette = ACCENT_PALETTES[settings.primaryColor || '#10b981'];
-    if (palette) {
-      for (const [k, v] of Object.entries(palette)) {
-        root.style.setProperty(k, v);
-      }
-    }
+    applyPrimaryPalette(settings.primaryColor);
   }, [settings.primaryColor]);
 
   const refreshAllAdminData = useCallback(async () => {
@@ -210,7 +219,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         apiRequest<Server[]>('/api/servers'),
         apiRequest<NodeGroup[]>('/api/groups'),
         apiRequest<VpnUser[]>('/api/users'),
-        apiRequest<LiveSession[]>('/api/sessions?refresh=false'),
+        apiRequest<LiveSession[]>('/api/sessions'),
         apiRequest<AppLog[]>('/api/system/logs'),
         apiRequest<AppSettings>('/api/system/settings'),
         apiRequest<Announcement[]>('/api/system/announcements'),
@@ -304,7 +313,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     void refreshStatus();
   }, [refreshStatus]);
 
-  const bootstrapAdmin = async (username: string, password: string) => {
+  const bootstrapAdmin = useCallback(async (username: string, password: string) => {
     const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/bootstrap', {
       method: 'POST',
       body: { username, password },
@@ -315,9 +324,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     const status = await apiRequest<AuthStatusResponse>('/api/auth/status', { skipAuth: true });
     setAuthStatus(status);
     await refreshAllAdminData();
-  };
+  }, [refreshAllAdminData]);
 
-  const login = async (username: string, password: string): Promise<AuthUser> => {
+  const login = useCallback(async (username: string, password: string): Promise<AuthUser> => {
     const res = await apiRequest<{ token: string; user: AuthUser }>('/api/auth/login', {
       method: 'POST',
       body: { username, password },
@@ -331,9 +340,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await refreshClientPortal();
     }
     return res.user;
-  };
+  }, [refreshAllAdminData, refreshClientPortal]);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' });
     } catch {
@@ -342,30 +351,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setAuthToken(null);
     setCurrentUser(null);
     setClientPortal(null);
-  };
+  }, []);
 
-  const logoutAllAdminSessions = async () => {
+  const logoutAllAdminSessions = useCallback(async () => {
     return apiRequest<{ success: boolean; revoked: number }>('/api/auth/logout-all', {
       method: 'POST',
     });
-  };
+  }, []);
 
-  const createUser = async (payload: Record<string, unknown>) => {
+  const createUser = useCallback(async (payload: Record<string, unknown>) => {
     const res = await apiRequest('/api/users', { method: 'POST', body: payload });
     await refreshUsersAndOverview();
     return res;
-  };
+  }, [refreshUsersAndOverview]);
 
-  const bulkCreateUsers = async (payload: Record<string, unknown>) => {
+  const bulkCreateUsers = useCallback(async (payload: Record<string, unknown>) => {
     const res = await apiRequest<{ count: number; users: VpnUser[] }>('/api/users/bulk', {
       method: 'POST',
       body: payload,
     });
     await refreshUsersAndOverview();
     return res;
-  };
+  }, [refreshUsersAndOverview]);
 
-  const bulkUserAction = async (payload: {
+  const bulkUserAction = useCallback(async (payload: {
     userIds: number[];
     action: BulkUserActionType;
     days?: number;
@@ -377,221 +386,274 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     });
     await refreshUsersAndOverview();
     return res;
-  };
+  }, [refreshUsersAndOverview]);
 
-  const updateUser = async (id: number, payload: Record<string, unknown>) => {
+  const updateUser = useCallback(async (id: number, payload: Record<string, unknown>) => {
     await apiRequest(`/api/users/${id}`, { method: 'PUT', body: payload });
     await refreshUsersAndOverview();
-  };
+  }, [refreshUsersAndOverview]);
 
-  const toggleUser = async (id: number) => {
+  const toggleUser = useCallback(async (id: number) => {
     await apiRequest(`/api/users/${id}/toggle`, { method: 'POST' });
     await refreshUsersAndOverview();
-  };
+  }, [refreshUsersAndOverview]);
 
-  const resetUserUsage = async (id: number) => {
+  const resetUserUsage = useCallback(async (id: number) => {
     await apiRequest(`/api/users/${id}/reset-usage`, { method: 'POST' });
     await refreshUsersAndOverview();
-  };
+  }, [refreshUsersAndOverview]);
 
-  const extendUser = async (id: number, days: number) => {
+  const extendUser = useCallback(async (id: number, days: number) => {
     await apiRequest(`/api/users/${id}/extend`, { method: 'POST', body: { days } });
     await refreshUsersAndOverview();
-  };
+  }, [refreshUsersAndOverview]);
 
-  const rotateUserSubToken = async (id: number) => {
+  const rotateUserSubToken = useCallback(async (id: number) => {
     const res = await apiRequest<{ user: VpnUser }>(`/api/users/${id}/rotate-sub`, {
       method: 'POST',
     });
     setUsers(prev => prev.map(u => (u.id === id ? res.user : u)));
     return res.user;
-  };
+  }, []);
 
-  const deleteUser = async (id: number) => {
+  const deleteUser = useCallback(async (id: number) => {
     await apiRequest(`/api/users/${id}`, { method: 'DELETE' });
     await refreshUsersAndOverview();
-  };
+  }, [refreshUsersAndOverview]);
 
-  const createServer = async (payload: Record<string, unknown>) => {
+  const createServer = useCallback(async (payload: Record<string, unknown>) => {
     await apiRequest('/api/servers', { method: 'POST', body: payload });
     await refreshServersAndOverview();
-  };
+  }, [refreshServersAndOverview]);
 
-  const updateServer = async (id: number, payload: Record<string, unknown>) => {
+  const updateServer = useCallback(async (id: number, payload: Record<string, unknown>) => {
     await apiRequest(`/api/servers/${id}`, { method: 'PUT', body: payload });
     await refreshServersAndOverview();
-  };
+  }, [refreshServersAndOverview]);
 
-  const deleteServer = async (id: number) => {
+  const deleteServer = useCallback(async (id: number) => {
     await apiRequest(`/api/servers/${id}`, { method: 'DELETE' });
     await refreshServersAndOverview();
-  };
+  }, [refreshServersAndOverview]);
 
-  const probeServer = async (id: number) => {
+  const probeServer = useCallback(async (id: number) => {
     await apiRequest(`/api/servers/${id}/probe`, { method: 'POST' });
     await refreshServersAndOverview();
-  };
+  }, [refreshServersAndOverview]);
 
-  const manageProtocol = async (serverId: number, protocol: string, action: string, port?: number) => {
+  const manageProtocol = useCallback(async (serverId: number, protocol: string, action: string, port?: number) => {
     const res = await apiRequest<{ success: boolean; sandbox: boolean; output: string }>(
       `/api/servers/${serverId}/protocols`,
       { method: 'POST', body: { protocol, action, port } }
     );
     await refreshServersAndOverview();
     return res;
-  };
+  }, [refreshServersAndOverview]);
 
-  const syncServerUsers = async (serverId: number) => {
+  const syncServerUsers = useCallback(async (serverId: number) => {
     const res = await apiRequest<{ synced: number; failed: number }>(`/api/servers/${serverId}/sync-users`, {
       method: 'POST',
     });
     await refreshServersAndOverview();
     return res;
-  };
+  }, [refreshServersAndOverview]);
 
-  const createGroup = async (payload: { name: string; description: string; serverIds: number[] }) => {
+  const createGroup = useCallback(async (payload: { name: string; description: string; serverIds: number[] }) => {
     await apiRequest('/api/groups', { method: 'POST', body: payload });
     await refreshServersAndOverview();
-  };
+  }, [refreshServersAndOverview]);
 
-  const updateGroup = async (id: number, payload: { name: string; description: string; serverIds: number[] }) => {
+  const updateGroup = useCallback(async (id: number, payload: { name: string; description: string; serverIds: number[] }) => {
     await apiRequest(`/api/groups/${id}`, { method: 'PUT', body: payload });
     await refreshServersAndOverview();
-  };
+  }, [refreshServersAndOverview]);
 
-  const deleteGroup = async (id: number) => {
+  const deleteGroup = useCallback(async (id: number) => {
     await apiRequest(`/api/groups/${id}`, { method: 'DELETE' });
     await refreshAllAdminData();
-  };
+  }, [refreshAllAdminData]);
 
-  const refreshSessions = async () => {
-    const list = await apiRequest<LiveSession[]>('/api/sessions?refresh=true');
+  const refreshSessions = useCallback(async (forceRefresh = true) => {
+    const list = forceRefresh
+      ? await apiRequest<LiveSession[]>('/api/sessions/refresh', { method: 'POST' })
+      : await apiRequest<LiveSession[]>('/api/sessions');
     setSessions(list);
-  };
+  }, []);
 
-  const disconnectSession = async (sessionId: string) => {
+  const disconnectSession = useCallback(async (sessionId: string) => {
     await apiRequest(`/api/sessions/${encodeURIComponent(sessionId)}/kill`, { method: 'POST' });
-    await refreshSessions();
-  };
+    await refreshSessions(false);
+  }, [refreshSessions]);
 
-  const clearLogs = async () => {
+  const clearLogs = useCallback(async () => {
     await apiRequest('/api/system/logs', { method: 'DELETE' });
     const lgs = await apiRequest<AppLog[]>('/api/system/logs');
     setLogs(lgs);
-  };
+  }, []);
 
-  const updateSettings = async (payload: Partial<AppSettings>) => {
+  const updateSettings = useCallback(async (payload: Partial<AppSettings>) => {
     await apiRequest('/api/system/settings', { method: 'PUT', body: payload });
     setSettings(prev => ({ ...prev, ...payload }));
-  };
+  }, []);
 
-  const createAnnouncement = async (payload: { title: string; message: string; type: string; groupId: string }) => {
+  const createAnnouncement = useCallback(async (payload: { title: string; message: string; type: string; groupId: string }) => {
     await apiRequest('/api/system/announcements', { method: 'POST', body: payload });
     const anns = await apiRequest<Announcement[]>('/api/system/announcements');
     setAnnouncements(anns);
-  };
+  }, []);
 
-  const deleteAnnouncement = async (id: number) => {
+  const deleteAnnouncement = useCallback(async (id: number) => {
     await apiRequest(`/api/system/announcements/${id}`, { method: 'DELETE' });
     const anns = await apiRequest<Announcement[]>('/api/system/announcements');
     setAnnouncements(anns);
-  };
+  }, []);
 
-  const blockIp = async (serverId: number, ip: string, reason?: string) => {
+  const blockIp = useCallback(async (serverId: number, ip: string, reason?: string) => {
     await apiRequest('/api/system/security/bans', { method: 'POST', body: { serverId, ip, reason } });
     const bans = await apiRequest<BannedIp[]>('/api/system/security/bans');
     setBannedIps(bans);
-  };
+  }, []);
 
-  const unbanIp = async (banId: number) => {
+  const unbanIp = useCallback(async (banId: number) => {
     await apiRequest(`/api/system/security/bans/${banId}`, { method: 'DELETE' });
     const bans = await apiRequest<BannedIp[]>('/api/system/security/bans');
     setBannedIps(bans);
-  };
+  }, []);
 
-  const applySecurityPolicy = async (antiBruteforce: boolean, disableRootPassword: boolean) => {
+  const applySecurityPolicy = useCallback(async (antiBruteforce: boolean, disableRootPassword: boolean) => {
     await apiRequest('/api/system/security/apply', {
       method: 'POST',
       body: { antiBruteforce, disableRootPassword },
     });
     await refreshAllAdminData();
-  };
+  }, [refreshAllAdminData]);
 
-  const changeAdminPassword = async (currentPassword: string, newPassword: string) => {
+  const changeAdminPassword = useCallback(async (currentPassword: string, newPassword: string) => {
     await apiRequest('/api/auth/change-password', {
       method: 'POST',
       body: { currentPassword, newPassword },
     });
-  };
+  }, []);
 
-  const exportBackup = async () => {
+  const exportBackup = useCallback(async () => {
     return apiRequest('/api/system/backup/export');
-  };
+  }, []);
 
-  const restoreBackup = async (backupJson: unknown) => {
+  const restoreBackup = useCallback(async (backupJson: unknown) => {
     await apiRequest('/api/system/backup/restore', { method: 'POST', body: backupJson });
     await refreshAllAdminData();
-  };
+  }, [refreshAllAdminData]);
 
-  return (
-    <AppContext.Provider
-      value={{
-        authStatus,
-        authLoading,
-        dataLoading,
-        currentUser,
-        clientPortal,
-        settings,
-        overview,
-        servers,
-        groups,
-        users,
-        sessions,
-        logs,
-        announcements,
-        bannedIps,
-        refreshStatus,
-        refreshAllAdminData,
-        refreshClientPortal,
-        bootstrapAdmin,
-        login,
-        logout,
-        logoutAllAdminSessions,
-        createUser,
-        bulkCreateUsers,
-        bulkUserAction,
-        updateUser,
-        toggleUser,
-        resetUserUsage,
-        extendUser,
-        rotateUserSubToken,
-        deleteUser,
-        createServer,
-        updateServer,
-        deleteServer,
-        probeServer,
-        manageProtocol,
-        syncServerUsers,
-        createGroup,
-        updateGroup,
-        deleteGroup,
-        refreshSessions,
-        disconnectSession,
-        clearLogs,
-        updateSettings,
-        createAnnouncement,
-        deleteAnnouncement,
-        blockIp,
-        unbanIp,
-        applySecurityPolicy,
-        changeAdminPassword,
-        exportBackup,
-        restoreBackup,
-      }}
-    >
-      {children}
-    </AppContext.Provider>
+  const value = useMemo<AppContextType>(
+    () => ({
+      authStatus,
+      authLoading,
+      dataLoading,
+      currentUser,
+      clientPortal,
+      settings,
+      overview,
+      servers,
+      groups,
+      users,
+      sessions,
+      logs,
+      announcements,
+      bannedIps,
+      refreshStatus,
+      refreshAllAdminData,
+      refreshClientPortal,
+      bootstrapAdmin,
+      login,
+      logout,
+      logoutAllAdminSessions,
+      createUser,
+      bulkCreateUsers,
+      bulkUserAction,
+      updateUser,
+      toggleUser,
+      resetUserUsage,
+      extendUser,
+      rotateUserSubToken,
+      deleteUser,
+      createServer,
+      updateServer,
+      deleteServer,
+      probeServer,
+      manageProtocol,
+      syncServerUsers,
+      createGroup,
+      updateGroup,
+      deleteGroup,
+      refreshSessions,
+      disconnectSession,
+      clearLogs,
+      updateSettings,
+      createAnnouncement,
+      deleteAnnouncement,
+      blockIp,
+      unbanIp,
+      applySecurityPolicy,
+      changeAdminPassword,
+      exportBackup,
+      restoreBackup,
+    }),
+    [
+      authStatus,
+      authLoading,
+      dataLoading,
+      currentUser,
+      clientPortal,
+      settings,
+      overview,
+      servers,
+      groups,
+      users,
+      sessions,
+      logs,
+      announcements,
+      bannedIps,
+      refreshStatus,
+      refreshAllAdminData,
+      refreshClientPortal,
+      bootstrapAdmin,
+      login,
+      logout,
+      logoutAllAdminSessions,
+      createUser,
+      bulkCreateUsers,
+      bulkUserAction,
+      updateUser,
+      toggleUser,
+      resetUserUsage,
+      extendUser,
+      rotateUserSubToken,
+      deleteUser,
+      createServer,
+      updateServer,
+      deleteServer,
+      probeServer,
+      manageProtocol,
+      syncServerUsers,
+      createGroup,
+      updateGroup,
+      deleteGroup,
+      refreshSessions,
+      disconnectSession,
+      clearLogs,
+      updateSettings,
+      createAnnouncement,
+      deleteAnnouncement,
+      blockIp,
+      unbanIp,
+      applySecurityPolicy,
+      changeAdminPassword,
+      exportBackup,
+      restoreBackup,
+    ]
   );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }
 
 export function useApp() {

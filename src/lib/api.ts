@@ -36,7 +36,7 @@ export async function apiRequest<T = any>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'X-Requested-With': 'NexusConnect',
+    'X-Requested-With': 'NextShield',
   };
 
   if (options.body !== undefined) {
