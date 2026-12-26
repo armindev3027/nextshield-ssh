@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # NextShield SSH — Smart Ubuntu Installer & Full CLI Control Tool (`nextshield`)
-# Supports Ubuntu 20.04 / 22.04 / 24.04 LTS
+# Supports Ubuntu 20.04 / 22.04 / 24.04 / 26.04 LTS
 # ==============================================================================
 set -euo pipefail
 
@@ -613,6 +613,24 @@ is_port_busy() {
   ss -H -tuln 2>/dev/null | awk '{print $5}' | grep -Eq "(^|:)${p}$"
 }
 
+detect_current_ssh_port() {
+  local p=""
+  if command -v ss >/dev/null 2>&1; then
+    p="$(ss -H -tlpn 2>/dev/null | awk '/"sshd"/ {print $4}' | sed -nE 's/.*:([0-9]+)$/\1/p' | head -n 1 || true)"
+  fi
+  if [ -z "${p}" ] && command -v sshd >/dev/null 2>&1; then
+    p="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}' || true)"
+  fi
+  if [ -z "${p}" ]; then
+    p="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true)"
+  fi
+  if [[ "${p}" =~ ^[0-9]+$ ]] && [ "${p}" -ge 1 ] && [ "${p}" -le 65535 ]; then
+    echo "${p}"
+  else
+    echo "22"
+  fi
+}
+
 pick_free_port() {
   local preferred="$1"
   shift
@@ -662,12 +680,16 @@ sync_local_ports_in_sqlite() {
 }
 
 echo "======================================================================"
-echo "  NextShield SSH — Smart Production Installer (Ubuntu 20.04–24.04)"
+echo "  NextShield SSH — Smart Production Installer (Ubuntu 20.04–26.04 LTS)"
 echo "======================================================================"
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y curl git ca-certificates gnupg ufw openssl sqlite3 iproute2
+export NEEDRESTART_MODE=l
+apt-get update -y </dev/null
+apt-get install -y \
+  -o Dpkg::Options::="--force-confdef" \
+  -o Dpkg::Options::="--force-confold" \
+  curl git ca-certificates gnupg ufw openssl sqlite3 iproute2 </dev/null
 
 # 1. Smart low-RAM guard: provision 1 GB swap if total RAM < 1024 MB and no swap exists
 TOTAL_RAM_MB="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 1024)"
@@ -684,8 +706,11 @@ fi
 # 2. Install Node.js 22 LTS (required for built-in node:sqlite)
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 22 ]; then
   echo "[>] Installing Node.js 22 LTS..."
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash - </dev/null
+  apt-get install -y \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    nodejs </dev/null
 fi
 
 NODE_BIN="$(command -v node)"
@@ -694,7 +719,7 @@ if [ -z "${NODE_BIN}" ]; then
   exit 1
 fi
 
-# 3. Clone or copy repository BEFORE creating data/backups inside INSTALL_DIR
+# 3. Clone, update, or copy repository BEFORE creating data/backups inside INSTALL_DIR
 if [ ! -d "${INSTALL_DIR}/.git" ]; then
   if [ "$(pwd)" != "${INSTALL_DIR}" ] && [ -f "./package.json" ] && [ -z "${NEXTSHIELD_REPO_URL:-${NEXUS_REPO_URL:-}}" ]; then
     echo "[>] Copying local project files into ${INSTALL_DIR}..."
@@ -712,6 +737,9 @@ if [ ! -d "${INSTALL_DIR}/.git" ]; then
       rm -rf "${TMP_CLONE}"
     fi
   fi
+elif [ -z "$(git -C "${INSTALL_DIR}" status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+  echo "[>] Syncing existing checkout in ${INSTALL_DIR}..."
+  git -C "${INSTALL_DIR}" pull --ff-only || true
 fi
 
 mkdir -p "${INSTALL_DIR}/data" "${INSTALL_DIR}/backups"
@@ -757,7 +785,7 @@ if [ -f "${ENV_FILE}" ]; then
   upsert_env "${ENV_FILE}" "NEXUS_UDPGW_PORT" "${UDPGW_PORT}"
   upsert_env "${ENV_FILE}" "NEXTSHIELD_ENABLE_HOST_EXEC" "true"
 else
-  SSH_PORT="${REQ_SSH_PORT:-22}"
+  SSH_PORT="${REQ_SSH_PORT:-$(detect_current_ssh_port)}"
   if [ -z "${NEXTSHIELD_PORT:-${NEXUS_PORT:-}}" ]; then
     PANEL_PORT="$(pick_free_port 3000 3001 8440 8880)"
   fi
@@ -775,7 +803,6 @@ else
 
   VAULT_KEY="$(openssl rand -hex 32)"
   cat <<EOF > "${ENV_FILE}"
-NODE_ENV=production
 PORT=${PANEL_PORT}
 HOST=0.0.0.0
 VAULT_SECRET=${VAULT_KEY}
@@ -803,7 +830,7 @@ else
 fi
 npm run build
 
-# 6. Configure primary local Ubuntu node tunneling stack & sync shifted ports to SQLite
+# 6. Configure primary local Ubuntu node tunneling stack & sync effective ports to .env and SQLite
 if [ -f "${INSTALL_DIR}/scripts/setup-node.sh" ]; then
   echo "[>] Configuring primary Ubuntu host tunneling stack..."
   bash "${INSTALL_DIR}/scripts/setup-node.sh" \
@@ -813,6 +840,15 @@ if [ -f "${INSTALL_DIR}/scripts/setup-node.sh" ]; then
     --stunnel-port "${STUNNEL_PORT}" \
     --udpgw-port "${UDPGW_PORT}" \
     --panel-port "${PANEL_PORT}"
+  if [ -f /etc/nexus-panel/node-ports.env ]; then
+    # shellcheck disable=SC1091
+    source /etc/nexus-panel/node-ports.env
+    upsert_env "${ENV_FILE}" "NEXUS_SSH_PORT" "${SSH_PORT}"
+    upsert_env "${ENV_FILE}" "NEXUS_DROPBEAR_PORT" "${DROPBEAR_PORT}"
+    upsert_env "${ENV_FILE}" "NEXUS_WS_PORT" "${WS_PORT}"
+    upsert_env "${ENV_FILE}" "NEXUS_STUNNEL_PORT" "${STUNNEL_PORT}"
+    upsert_env "${ENV_FILE}" "NEXUS_UDPGW_PORT" "${UDPGW_PORT}"
+  fi
 fi
 sync_local_ports_in_sqlite
 
@@ -826,6 +862,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
+Environment=NODE_ENV=production
 EnvironmentFile=${ENV_FILE}
 ExecStart=${NODE_BIN} ${INSTALL_DIR}/dist/server.cjs
 Restart=always
@@ -845,10 +882,16 @@ systemctl restart nexus-panel
 if [ -n "${PANEL_DOMAIN}" ]; then
   echo "[>] Configuring automatic HTTPS via Caddy for ${PANEL_DOMAIN}..."
   if ! command -v caddy >/dev/null 2>&1; then
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https
+    apt-get install -y \
+      -o Dpkg::Options::="--force-confdef" \
+      -o Dpkg::Options::="--force-confold" \
+      debian-keyring debian-archive-keyring apt-transport-https </dev/null
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg --yes
     curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
-    apt-get update -y && apt-get install -y caddy
+    apt-get update -y </dev/null && apt-get install -y \
+      -o Dpkg::Options::="--force-confdef" \
+      -o Dpkg::Options::="--force-confold" \
+      caddy </dev/null
   fi
 
   mkdir -p /etc/caddy/conf.d

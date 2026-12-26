@@ -465,6 +465,13 @@ class NodeExecutor {
     hostFingerprint: string;
     osInfo: string;
     latencyMs: number;
+    effectivePorts?: {
+      sshPort: number;
+      dropbearPort: number;
+      wsPort: number;
+      stunnelPort: number;
+      udpgwPort: number;
+    };
     error?: string;
   }> {
     const started = Date.now();
@@ -489,7 +496,9 @@ class NodeExecutor {
         host: params.ip,
         port: params.sshPort || 22,
         username: params.sshUsername || 'root',
-        readyTimeout: 10000,
+        readyTimeout: 15000,
+        keepaliveInterval: 10000,
+        keepaliveCountMax: 24,
         hostHash: 'sha256',
         hostVerifier: (hashValue: string | Buffer) => {
           const { matched, observed } = this.verifyFingerprint(expected, hashValue);
@@ -544,12 +553,26 @@ class NodeExecutor {
       const osMatch = execRes.stdout.match(/NEXUS_OS=(.+)/);
       const osInfo = osMatch ? osMatch[1].trim() : 'Ubuntu Linux';
 
+      const portsMatch = execRes.stdout.match(
+        /NEXTSHIELD_EFFECTIVE_PORTS\s+ssh=(\d+)\s+dropbear=(\d+)\s+ws=(\d+)\s+stunnel=(\d+)\s+udpgw=(\d+)/
+      );
+      const effectivePorts = portsMatch
+        ? {
+            sshPort: Number(portsMatch[1]),
+            dropbearPort: Number(portsMatch[2]),
+            wsPort: Number(portsMatch[3]),
+            stunnelPort: Number(portsMatch[4]),
+            udpgwPort: Number(portsMatch[5]),
+          }
+        : undefined;
+
       return {
         ok: true,
         sandbox: false,
         hostFingerprint: observedFp,
         osInfo,
         latencyMs: Math.max(1, Date.now() - started),
+        effectivePorts,
       };
     } catch (err: any) {
       ssh.dispose();

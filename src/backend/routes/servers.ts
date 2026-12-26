@@ -330,7 +330,7 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     name,
     location = 'Global',
     groupId = null,
-    sshPort = 22,
+    sshPort = 0,
     dropbearPort = 443,
     wsPort = 80,
     stunnelPort = 444,
@@ -348,8 +348,12 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     return;
   }
 
-  const ports = [sshPort, dropbearPort, wsPort, stunnelPort, udpgwPort];
-  if (!ports.every(isValidPort)) {
+  // sshPort === 0 or 'auto' preserves the node's currently active SSH port safely
+  const normalizedSshPort =
+    sshPort === 0 || sshPort === '0' || sshPort === 'auto' ? 0 : Number(sshPort);
+  const sshPortOk = normalizedSshPort === 0 || isValidPort(normalizedSshPort);
+  const tunnelPorts = [dropbearPort, wsPort, stunnelPort, udpgwPort];
+  if (!sshPortOk || !tunnelPorts.every(isValidPort)) {
     res.status(400).json({ error: 'All port numbers must be integers between 1 and 65535.' });
     return;
   }
@@ -397,7 +401,7 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     cleanName,
     sanitizeText(location, 40) || 'Global',
     parsedGroupId,
-    Number(sshPort),
+    normalizedSshPort,
     Number(dropbearPort),
     Number(wsPort),
     Number(stunnelPort),
@@ -556,6 +560,12 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
     return;
   }
 
+  const effectiveSshPort = bootRes.effectivePorts?.sshPort || finalSshPort;
+  const effectiveDropbearPort = bootRes.effectivePorts?.dropbearPort || Number(dropbearPort);
+  const effectiveWsPort = bootRes.effectivePorts?.wsPort || Number(wsPort);
+  const effectiveStunnelPort = bootRes.effectivePorts?.stunnelPort || Number(stunnelPort);
+  const effectiveUdpgwPort = bootRes.effectivePorts?.udpgwPort || Number(udpgwPort);
+
   const db = getDb();
   const nowIso = new Date().toISOString();
   const servicesStatusJson = buildInitialServicesStatus(protocolFlags);
@@ -578,11 +588,11 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
       `).run(
         cleanName,
         sanitizeText(location, 40) || 'Global',
-        finalSshPort,
-        Number(dropbearPort),
-        Number(wsPort),
-        Number(stunnelPort),
-        Number(udpgwPort),
+        effectiveSshPort,
+        effectiveDropbearPort,
+        effectiveWsPort,
+        effectiveStunnelPort,
+        effectiveUdpgwPort,
         protocolFlags.enableDropbear ? 1 : 0,
         protocolFlags.enableWs ? 1 : 0,
         protocolFlags.enableStunnel ? 1 : 0,
@@ -608,11 +618,11 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
           cleanName,
           cleanIp,
           sanitizeText(location, 40) || 'Global',
-          finalSshPort,
-          Number(dropbearPort),
-          Number(wsPort),
-          Number(stunnelPort),
-          Number(udpgwPort),
+          effectiveSshPort,
+          effectiveDropbearPort,
+          effectiveWsPort,
+          effectiveStunnelPort,
+          effectiveUdpgwPort,
           protocolFlags.enableDropbear ? 1 : 0,
           protocolFlags.enableWs ? 1 : 0,
           protocolFlags.enableStunnel ? 1 : 0,
@@ -707,6 +717,8 @@ router.get('/enroll/script/:token', enrollLimiter, (req, res) => {
   const enStunnel = enrollment.enable_stunnel === 0 ? 0 : 1;
   const enUdpgw = enrollment.enable_udpgw === 0 ? 0 : 1;
 
+  const sshPortArg = Number(enrollment.ssh_port) === 0 ? 'auto' : String(Number(enrollment.ssh_port));
+
   const script = `#!/usr/bin/env bash
 set -euo pipefail
 
@@ -738,7 +750,7 @@ trap 'rm -f "\${TMP_SETUP}"' EXIT
 printf '%s' '${setupScriptB64}' | base64 -d > "\${TMP_SETUP}"
 chmod +x "\${TMP_SETUP}"
 bash "\${TMP_SETUP}" \\
-  --ssh-port ${Number(enrollment.ssh_port)} \\
+  --ssh-port ${sshPortArg} \\
   --dropbear-port ${Number(enrollment.dropbear_port)} \\
   --ws-port ${Number(enrollment.ws_port)} \\
   --stunnel-port ${Number(enrollment.stunnel_port)} \\
@@ -748,6 +760,15 @@ bash "\${TMP_SETUP}" \\
   --enable-stunnel ${enStunnel} \\
   --enable-udpgw ${enUdpgw}
 
+SSH_PORT=${Number(enrollment.ssh_port) || 22}
+DROPBEAR_PORT=${Number(enrollment.dropbear_port)}
+WS_PORT=${Number(enrollment.ws_port)}
+STUNNEL_PORT=${Number(enrollment.stunnel_port)}
+UDPGW_PORT=${Number(enrollment.udpgw_port)}
+if [ -f /etc/nexus-panel/node-ports.env ]; then
+  source /etc/nexus-panel/node-ports.env
+fi
+
 # 3. Gather Public IP, OS Version, and Host Ed25519 Fingerprint for MITM Pinning
 echo "[3/4] Detecting public IP and SSH host key fingerprint..."
 PUBLIC_IP="$(curl -4fsS --max-time 6 https://api.ipify.org 2>/dev/null || curl -4fsS --max-time 6 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')"
@@ -756,7 +777,7 @@ OS_INFO="$(. /etc/os-release 2>/dev/null && echo "\${PRETTY_NAME}" || uname -sr)
 
 # 4. Complete Single-Use Registration Callback with Control Plane
 echo "[4/4] Registering node (\${PUBLIC_IP}) with NextShield SSH control plane..."
-PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"ip":sys.argv[2],"hostFingerprint":sys.argv[3],"osInfo":sys.argv[4]}))' '${token}' "\${PUBLIC_IP}" "\${HOST_FP}" "\${OS_INFO}")"
+PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"ip":sys.argv[2],"hostFingerprint":sys.argv[3],"osInfo":sys.argv[4],"sshPort":int(sys.argv[5]),"dropbearPort":int(sys.argv[6]),"wsPort":int(sys.argv[7]),"stunnelPort":int(sys.argv[8]),"udpgwPort":int(sys.argv[9])}))' '${token}' "\${PUBLIC_IP}" "\${HOST_FP}" "\${OS_INFO}" "\${SSH_PORT}" "\${DROPBEAR_PORT}" "\${WS_PORT}" "\${STUNNEL_PORT}" "\${UDPGW_PORT}")"
 
 RESP="$(curl -fsSL -X POST "${origin}/api/servers/enroll/complete" \\
   -H "Content-Type: application/json" \\
@@ -765,6 +786,7 @@ RESP="$(curl -fsSL -X POST "${origin}/api/servers/enroll/complete" \\
 echo "================================================================"
 echo "  Node enrolled successfully!"
 echo "  IP:          \${PUBLIC_IP}"
+echo "  SSH Port:    \${SSH_PORT}"
 echo "  Fingerprint: \${HOST_FP}"
 echo "  Response:    \${RESP}"
 echo "================================================================"
@@ -776,7 +798,17 @@ echo "================================================================"
 
 // Callback called by the newly configured Ubuntu node to finalize enrollment
 router.post('/enroll/complete', enrollLimiter, (req, res) => {
-  const { token, ip, hostFingerprint = '', osInfo = '' } = req.body || {};
+  const {
+    token,
+    ip,
+    hostFingerprint = '',
+    osInfo = '',
+    sshPort: reportedSshPort,
+    dropbearPort: reportedDropbearPort,
+    wsPort: reportedWsPort,
+    stunnelPort: reportedStunnelPort,
+    udpgwPort: reportedUdpgwPort,
+  } = req.body || {};
 
   if (!isValidEnrollToken(token)) {
     res.status(400).json({ error: 'Invalid enrollment token.' });
@@ -842,6 +874,24 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
       enableUdpGw: Boolean(enUdpgw),
     });
 
+    const finalSshPort = isValidPort(reportedSshPort)
+      ? Number(reportedSshPort)
+      : isValidPort(enrollment.ssh_port)
+      ? Number(enrollment.ssh_port)
+      : 22;
+    const finalDropbearPort = isValidPort(reportedDropbearPort)
+      ? Number(reportedDropbearPort)
+      : Number(enrollment.dropbear_port);
+    const finalWsPort = isValidPort(reportedWsPort)
+      ? Number(reportedWsPort)
+      : Number(enrollment.ws_port);
+    const finalStunnelPort = isValidPort(reportedStunnelPort)
+      ? Number(reportedStunnelPort)
+      : Number(enrollment.stunnel_port);
+    const finalUdpgwPort = isValidPort(reportedUdpgwPort)
+      ? Number(reportedUdpgwPort)
+      : Number(enrollment.udpgw_port);
+
     if (existing) {
       id = existing.id;
       db.prepare(`
@@ -856,11 +906,11 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
       `).run(
         enrollment.name,
         enrollment.location || 'Global',
-        enrollment.ssh_port,
-        enrollment.dropbear_port,
-        enrollment.ws_port,
-        enrollment.stunnel_port,
-        enrollment.udpgw_port,
+        finalSshPort,
+        finalDropbearPort,
+        finalWsPort,
+        finalStunnelPort,
+        finalUdpgwPort,
         enDropbear,
         enWs,
         enStunnel,
@@ -885,11 +935,11 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
           enrollment.name,
           cleanIp,
           enrollment.location || 'Global',
-          enrollment.ssh_port,
-          enrollment.dropbear_port,
-          enrollment.ws_port,
-          enrollment.stunnel_port,
-          enrollment.udpgw_port,
+          finalSshPort,
+          finalDropbearPort,
+          finalWsPort,
+          finalStunnelPort,
+          finalUdpgwPort,
           enDropbear,
           enWs,
           enStunnel,

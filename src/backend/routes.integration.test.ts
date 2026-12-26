@@ -231,11 +231,41 @@ test('4. C1 + M2: enroll token validates groupId, persists protocol flags & pane
   });
   assert.equal(scriptRes.status, 200);
   const scriptText = await scriptRes.text();
+  assert.ok(scriptText.includes('--ssh-port auto'));
   assert.ok(scriptText.includes('--enable-dropbear 0'));
   assert.ok(scriptText.includes('--enable-ws 1'));
   assert.ok(scriptText.includes('--enable-stunnel 0'));
   assert.ok(scriptText.includes('--enable-udpgw 1'));
   assert.ok(scriptText.includes('https://panel.example.com/api/servers/enroll/complete'));
+
+  // Verify enrollment callback accepts auto-detected sshPort & shifted dropbearPort
+  const completeRes = await api('/api/servers/enroll/complete', {
+    method: 'POST',
+    auth: false,
+    json: {
+      token,
+      ip: '203.0.113.77',
+      hostFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      osInfo: 'Ubuntu 26.04 LTS',
+      sshPort: 7017,
+      dropbearPort: 2222,
+      wsPort: 8080,
+      stunnelPort: 8443,
+      udpgwPort: 7301,
+    },
+  });
+  assert.equal(completeRes.status, 201);
+  const statusRes = await api(`/api/servers/enroll/status/${encodeURIComponent(token)}`);
+  const statusBody = await readJson(statusRes);
+  assert.equal(statusBody?.status, 'enrolled');
+  assert.equal(statusBody?.server?.sshPort, 7017);
+  assert.equal(statusBody?.server?.dropbearPort, 2222);
+  assert.equal(statusBody?.server?.wsPort, 8080);
+
+  // Clean up enrolled test node so later tests have clean state
+  if (statusBody?.server?.id) {
+    await api(`/api/servers/${statusBody.server.id}`, { method: 'DELETE' });
+  }
 
   const badBootstrap = await api('/api/servers/bootstrap-ssh', {
     method: 'POST',

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# NextShield SSH — Production Ubuntu Node Setup Script (Ubuntu 20.04 / 22.04 / 24.04)
+# NextShield SSH — Production Ubuntu Node Setup Script (Ubuntu 20.04–26.04 LTS)
 # Configures:
 #   1. TCP BBR & kernel network throughput tuning
 #   2. OpenSSH (Ubuntu 24.04 ssh.socket + sshd_config.d safe configuration)
@@ -19,7 +19,7 @@ if [ "${EUID}" -ne 0 ]; then
   exit 1
 fi
 
-SSH_PORT=22
+SSH_PORT=auto
 DROPBEAR_PORT=443
 WS_PORT=80
 STUNNEL_PORT=444
@@ -48,6 +48,73 @@ validate_port() {
   fi
 }
 
+detect_current_ssh_port() {
+  local p=""
+  if command -v ss >/dev/null 2>&1; then
+    p="$(ss -H -tlpn 2>/dev/null | awk '/"sshd"/ {print $4}' | sed -nE 's/.*:([0-9]+)$/\1/p' | head -n 1 || true)"
+  fi
+  if [ -z "${p}" ] && command -v sshd >/dev/null 2>&1; then
+    p="$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}' || true)"
+  fi
+  if [ -z "${p}" ]; then
+    p="$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true)"
+  fi
+  if [[ "${p}" =~ ^[0-9]+$ ]] && [ "${p}" -ge 1 ] && [ "${p}" -le 65535 ]; then
+    echo "${p}"
+  else
+    echo "22"
+  fi
+}
+
+is_port_claimed_by_other_service() {
+  local port="$1"
+  local own_regex="$2"
+  command -v ss >/dev/null 2>&1 || return 1
+  local listeners
+  listeners="$(ss -H -tlpn 2>/dev/null | awk -v p="${port}" '{addr=$4; sub(/^.*:/, "", addr); if (addr == p) print $0}')"
+  [ -z "${listeners}" ] && return 1
+  if [ -n "${own_regex}" ]; then
+    if ! printf '%s\n' "${listeners}" | grep -qvE "${own_regex}"; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
+is_port_in_list() {
+  local port="$1"
+  shift
+  local item
+  for item in "$@"; do
+    [ "${item}" = "${port}" ] && return 0
+  done
+  return 1
+}
+
+resolve_service_port() {
+  local label="$1"
+  local preferred="$2"
+  local own_regex="$3"
+  local reserved_csv="$4"
+  shift 4
+  local reserved_arr=()
+  IFS=',' read -r -a reserved_arr <<< "${reserved_csv}"
+
+  if ! is_port_in_list "${preferred}" "${reserved_arr[@]}" && ! is_port_claimed_by_other_service "${preferred}" "${own_regex}"; then
+    echo "${preferred}"
+    return 0
+  fi
+  local candidate
+  for candidate in "$@"; do
+    if ! is_port_in_list "${candidate}" "${reserved_arr[@]}" && ! is_port_claimed_by_other_service "${candidate}" "${own_regex}"; then
+      echo "[!] Port ${preferred} is already in use; automatically shifted ${label} to port ${candidate}." >&2
+      echo "${candidate}"
+      return 0
+    fi
+  done
+  echo "${preferred}"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ssh-port) SSH_PORT="${2:?Missing value for $1}"; shift 2 ;;
@@ -66,13 +133,43 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [ "${SSH_PORT}" = "auto" ] || [ "${SSH_PORT}" = "0" ]; then
+  SSH_PORT="$(detect_current_ssh_port)"
+  echo "[>] Auto-detected existing OpenSSH port: ${SSH_PORT}"
+fi
+
 validate_port "SSH_PORT" "${SSH_PORT}"
 validate_port "DROPBEAR_PORT" "${DROPBEAR_PORT}"
 validate_port "WS_PORT" "${WS_PORT}"
 validate_port "STUNNEL_PORT" "${STUNNEL_PORT}"
 validate_port "UDPGW_PORT" "${UDPGW_PORT}"
 
+# Automatically shift enabled tunnel ports if occupied by another daemon (e.g. nginx, caddy, vpnserver)
+RESERVED_PORTS="${SSH_PORT},${PANEL_PORT}"
+if [ "${ENABLE_DROPBEAR}" -eq 1 ]; then
+  DROPBEAR_PORT="$(resolve_service_port "Dropbear" "${DROPBEAR_PORT}" '"dropbear"' "${RESERVED_PORTS}" 2222 2223 2244 4430)"
+  RESERVED_PORTS="${RESERVED_PORTS},${DROPBEAR_PORT}"
+fi
+if [ "${ENABLE_WS}" -eq 1 ]; then
+  WS_MAIN_PID="$(systemctl show -p MainPID --value nexus-ws 2>/dev/null || echo 0)"
+  WS_OWN_REGEX='nexus-ws-proxy'
+  if [[ "${WS_MAIN_PID}" =~ ^[1-9][0-9]*$ ]]; then
+    WS_OWN_REGEX="pid=${WS_MAIN_PID}([^0-9]|$)"
+  fi
+  WS_PORT="$(resolve_service_port "WebSocket-SSH" "${WS_PORT}" "${WS_OWN_REGEX}" "${RESERVED_PORTS}" 8080 8081 8880 8888)"
+  RESERVED_PORTS="${RESERVED_PORTS},${WS_PORT}"
+fi
+if [ "${ENABLE_STUNNEL}" -eq 1 ]; then
+  STUNNEL_PORT="$(resolve_service_port "Stunnel TLS" "${STUNNEL_PORT}" '"stunnel4?"' "${RESERVED_PORTS}" 8443 8444 9443 4440)"
+  RESERVED_PORTS="${RESERVED_PORTS},${STUNNEL_PORT}"
+fi
+if [ "${ENABLE_UDPGW}" -eq 1 ]; then
+  UDPGW_PORT="$(resolve_service_port "BadVPN UDPGW" "${UDPGW_PORT}" '"badvpn-udpgw"' "${RESERVED_PORTS}" 7300 7301 7302 7310)"
+  RESERVED_PORTS="${RESERVED_PORTS},${UDPGW_PORT}"
+fi
+
 export DEBIAN_FRONTEND=noninteractive
+export NEEDRESTART_MODE=l
 echo "[+] Setting up hardened Ubuntu node for NextShield SSH..."
 
 # Prevent dpkg postinst from starting Dropbear on default port 22 (occupied by OpenSSH)
@@ -85,16 +182,12 @@ cleanup_policy_rc() {
 }
 trap cleanup_policy_rc EXIT
 
-if [ ! -e /etc/default/dropbear ]; then
-  cat <<EOF > /etc/default/dropbear
-NO_START=1
-DROPBEAR_PORT=${DROPBEAR_PORT}
-DROPBEAR_EXTRA_ARGS="-w -g"
-EOF
-elif grep -qE '^NO_START=' /etc/default/dropbear; then
-  sed -i 's/^NO_START=.*/NO_START=1/' /etc/default/dropbear
-else
-  printf '\nNO_START=1\n' >> /etc/default/dropbear
+if [ -f /etc/default/dropbear ]; then
+  if grep -qE '^NO_START=' /etc/default/dropbear; then
+    sed -i 's/^NO_START=.*/NO_START=1/' /etc/default/dropbear
+  else
+    printf '\nNO_START=1\n' >> /etc/default/dropbear
+  fi
 fi
 
 if [ ! -e /usr/sbin/policy-rc.d ]; then
@@ -106,10 +199,12 @@ EOF
   CREATED_POLICY_RC=1
 fi
 
-apt-get update -y
+apt-get update -y </dev/null
 apt-get install -y \
+  -o Dpkg::Options::="--force-confdef" \
+  -o Dpkg::Options::="--force-confold" \
   git curl cmake build-essential gcc g++ \
-  dropbear stunnel4 fail2ban python3 python3-systemd iptables ufw openssl
+  dropbear stunnel4 fail2ban python3 python3-systemd iptables ufw openssl </dev/null
 
 cleanup_policy_rc
 CREATED_POLICY_RC=0
@@ -253,7 +348,7 @@ if [ ! -x /usr/local/bin/badvpn-udpgw ]; then
   mkdir -p /usr/src/badvpn-build
   (
     cd /usr/src/badvpn-build
-    cmake /usr/src/badvpn -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1
+    cmake /usr/src/badvpn -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1
     make -j"$(nproc)" install
   )
   if [ ! -x /usr/local/bin/badvpn-udpgw ]; then
@@ -1305,6 +1400,16 @@ if command -v ufw >/dev/null 2>&1; then
   fi
 fi
 
+# Persist effective resolved ports for control-plane enrollment & panel sync
+cat <<EOF > /etc/nexus-panel/node-ports.env
+SSH_PORT=${SSH_PORT}
+DROPBEAR_PORT=${DROPBEAR_PORT}
+WS_PORT=${WS_PORT}
+STUNNEL_PORT=${STUNNEL_PORT}
+UDPGW_PORT=${UDPGW_PORT}
+EOF
+chmod 644 /etc/nexus-panel/node-ports.env
+
 # Collect node SHA-256 SSH host key fingerprint for MITM pinning
 HOST_FP="$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 2>/dev/null | awk '{print $2}' || ssh-keygen -lf /etc/ssh/ssh_host_rsa_key.pub -E sha256 2>/dev/null | awk '{print $2}' || true)"
 
@@ -1312,10 +1417,12 @@ HOST_FP="$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256 2>/dev/nul
 if [ -n "${ENROLL_URL}" ] && [ -n "${ENROLL_TOKEN}" ]; then
   PUBLIC_IP="$(curl -4fsS --max-time 6 https://api.ipify.org 2>/dev/null || curl -4fsS --max-time 6 https://ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')"
   OS_INFO="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME}" || uname -sr)"
-  ENROLL_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"ip":sys.argv[2],"hostFingerprint":sys.argv[3],"osInfo":sys.argv[4]}))' "${ENROLL_TOKEN}" "${PUBLIC_IP}" "${HOST_FP}" "${OS_INFO}")"
+  ENROLL_PAYLOAD="$(python3 -c 'import json,sys; print(json.dumps({"token":sys.argv[1],"ip":sys.argv[2],"hostFingerprint":sys.argv[3],"osInfo":sys.argv[4],"sshPort":int(sys.argv[5]),"dropbearPort":int(sys.argv[6]),"wsPort":int(sys.argv[7]),"stunnelPort":int(sys.argv[8]),"udpgwPort":int(sys.argv[9])}))' "${ENROLL_TOKEN}" "${PUBLIC_IP}" "${HOST_FP}" "${OS_INFO}" "${SSH_PORT}" "${DROPBEAR_PORT}" "${WS_PORT}" "${STUNNEL_PORT}" "${UDPGW_PORT}")"
   curl -fsSL -X POST "${ENROLL_URL}" -H "Content-Type: application/json" -d "${ENROLL_PAYLOAD}" >/dev/null
   echo "[OK] Node enrolled with control plane (${PUBLIC_IP}, pinned: ${HOST_FP:-TOFU})."
 fi
+
+echo "NEXTSHIELD_EFFECTIVE_PORTS ssh=${SSH_PORT} dropbear=${DROPBEAR_PORT} ws=${WS_PORT} stunnel=${STUNNEL_PORT} udpgw=${UDPGW_PORT}"
 
 echo "======================================================================"
 echo "[OK] Hardened Ubuntu Node Setup Complete!"

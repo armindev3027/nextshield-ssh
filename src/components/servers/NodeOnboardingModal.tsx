@@ -58,7 +58,7 @@ export function NodeOnboardingModal({
     name: '',
     location: 'Germany',
     groupId: '',
-    sshPort: 22,
+    sshPort: 0,
     dropbearPort: 443,
     wsPort: 80,
     stunnelPort: 444,
@@ -111,7 +111,7 @@ export function NodeOnboardingModal({
       name: '',
       location: 'Germany',
       groupId: defaultPool,
-      sshPort: 22,
+      sshPort: 0,
       dropbearPort: 443,
       wsPort: 80,
       stunnelPort: 444,
@@ -309,7 +309,7 @@ export function NodeOnboardingModal({
     idPrefix: string
   ) => (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-      {/* OpenSSH — always required */}
+      {/* OpenSSH — always required; Auto (0) preserves existing node SSH port in 1-command mode */}
       <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5">
         <div className="min-w-0">
           <label htmlFor={`${idPrefix}-ssh`} className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 block">
@@ -320,19 +320,58 @@ export function NodeOnboardingModal({
               : 'OpenSSH'}
           </label>
           <span className="text-[10px] text-emerald-600 dark:text-emerald-400">
-            {lang === 'fa' ? 'الزامی' : 'Required'}
+            {sshKey === 'sshPort' && Number(state[sshKey]) === 0
+              ? lang === 'fa'
+                ? 'حفظ پورت فعلی سرور'
+                : 'Keep current port'
+              : lang === 'fa'
+              ? 'الزامی'
+              : 'Required'}
           </span>
         </div>
-        <input
-          id={`${idPrefix}-ssh`}
-          type="number"
-          min={1}
-          max={65535}
-          dir="ltr"
-          value={state[sshKey] ?? 22}
-          onChange={e => setState(prev => ({ ...prev, [sshKey]: Number(e.target.value) }))}
-          className="w-20 h-8 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-md px-2 text-xs font-mono tabular-nums text-center"
-        />
+        {sshKey === 'sshPort' ? (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                setState(prev => ({
+                  ...prev,
+                  [sshKey]: Number(prev[sshKey]) === 0 ? 22 : 0,
+                }))
+              }
+              className={`h-8 px-2 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                Number(state[sshKey]) === 0
+                  ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400'
+              }`}
+            >
+              {lang === 'fa' ? 'خودکار' : 'Auto'}
+            </button>
+            {Number(state[sshKey]) !== 0 && (
+              <input
+                id={`${idPrefix}-ssh`}
+                type="number"
+                min={1}
+                max={65535}
+                dir="ltr"
+                value={state[sshKey] ?? 22}
+                onChange={e => setState(prev => ({ ...prev, [sshKey]: Number(e.target.value) }))}
+                className="w-18 h-8 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-md px-2 text-xs font-mono tabular-nums text-center"
+              />
+            )}
+          </div>
+        ) : (
+          <input
+            id={`${idPrefix}-ssh`}
+            type="number"
+            min={1}
+            max={65535}
+            dir="ltr"
+            value={state[sshKey] ?? 22}
+            onChange={e => setState(prev => ({ ...prev, [sshKey]: Number(e.target.value) }))}
+            className="w-20 h-8 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-md px-2 text-xs font-mono tabular-nums text-center"
+          />
+        )}
       </div>
 
       {(
@@ -667,8 +706,8 @@ export function NodeOnboardingModal({
                 <ShieldCheck className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
                 <span>
                   {lang === 'fa'
-                    ? 'بدون نیاز به رمز عبور روت یا کپی دستی کلید! توکن یک‌بارمصرف ۱۵ دقیقه‌ای ساخته می‌شود و پس از اجرای دستور روی VPS، نود به‌صورت خودکار شناسایی، پین و آنلاین می‌شود.'
-                    : 'No root password or manual key copy needed. Generates a 15-minute single-use token; once run on your Ubuntu VPS, the node pins its host key and joins automatically.'}
+                    ? 'بدون نیاز به رمز عبور روت یا کپی دستی کلید! پورت فعلی SSH سرور به‌طور خودکار حفظ می‌شود و پورت‌های اشغال‌شده (مثل ۴۴۳/۸۰) هوشمندانه جابه‌جا می‌شوند.'
+                    : 'No root password or manual key copy needed. Automatically preserves the node’s current SSH port and shifts any busy ports (e.g. 443/80) without disrupting existing services.'}
                 </span>
               </div>
             </form>
@@ -721,8 +760,8 @@ export function NodeOnboardingModal({
 
               <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
                 {lang === 'fa'
-                  ? 'این یک دستور را در ترمینال سرور اوبونتو (20.04 / 22.04 / 24.04) اجرا کنید تا نود به‌صورت خودکار به پنل متصل شود:'
-                  : 'Run this single command on your Ubuntu 20.04–24.04 VPS as root to complete automatic enrollment:'}
+                  ? 'این یک دستور را در ترمینال سرور اوبونتو (20.04–26.04 LTS) اجرا کنید تا نود به‌صورت خودکار به پنل متصل شود:'
+                  : 'Run this single command on your Ubuntu 20.04–26.04 LTS VPS as root to complete automatic enrollment:'}
               </p>
 
               <div className="flex items-center gap-2 p-3.5 rounded-lg bg-zinc-950 border border-zinc-800" dir="ltr">
