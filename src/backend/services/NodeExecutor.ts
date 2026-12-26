@@ -789,14 +789,15 @@ class NodeExecutor {
     }
     const script = [
       `if id -u ${username} >/dev/null 2>&1; then`,
-      `USER_UID=$(id -u ${username});`,
-      `pkill -9 -u ${username} || true;`,
-      `if command -v iptables >/dev/null 2>&1; then iptables -D NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi;`,
-      `if command -v ip6tables >/dev/null 2>&1; then ip6tables -D NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi;`,
-      `userdel -f ${username} || true;`,
+      `  USER_UID=$(id -u ${username})`,
+      `  loginctl terminate-user ${username} 2>/dev/null || true`,
+      `  pkill -9 -u ${username} || true`,
+      `  if command -v iptables >/dev/null 2>&1; then iptables -D NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi`,
+      `  if command -v ip6tables >/dev/null 2>&1; then ip6tables -D NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi`,
+      `  userdel -f ${username} || true`,
       `fi`,
       `rm -f /etc/nexus-panel/limits/${username}.json`,
-    ].join(' ');
+    ].join('\n');
     return this.run(server, script);
   }
 
