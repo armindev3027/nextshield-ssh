@@ -6,6 +6,7 @@ import {
   Activity,
   Server,
   Layers,
+  Package,
   Users,
   Radio,
   Terminal,
@@ -24,6 +25,7 @@ interface SidebarProps {
 const NAV_ITEMS = [
   { path: '/admin', label: 'nav.dashboard', icon: LayoutDashboard },
   { path: '/admin/clients', label: 'nav.clients', icon: Users },
+  { path: '/admin/plans', label: 'nav.plans', icon: Package },
   { path: '/admin/servers', label: 'nav.servers', icon: Server },
   { path: '/admin/groups', label: 'nav.groups', icon: Layers },
   { path: '/admin/sessions', label: 'nav.sessions', icon: Radio },

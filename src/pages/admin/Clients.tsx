@@ -1,15 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
-import { BulkUserActionType, UserStatus, VpnUser } from '../../types';
+import { Select } from '../../components/ui/Select';
+import { BulkUserActionType, ExpiryMode, SubscriptionPlan, UserStatus, VpnUser } from '../../types';
 import { copyToClipboard } from '../../lib/clipboard';
+import { localizeApiError } from '../../lib/errors';
 import {
   buildSshUri,
   buildSubscriptionCard,
+  downloadTextFile,
   formatBytes,
   formatDate,
   getDaysRemaining,
@@ -41,60 +44,12 @@ import {
 
 const PAGE_SIZE = 25;
 
-interface PlanPreset {
-  id: string;
-  labelEn: string;
-  labelFa: string;
-  quotaGb: number;
-  expiryDays: number;
-  maxConnections: number;
-  expiryMode: 'fixed' | 'first_connect';
-}
-
-const PLAN_PRESETS: PlanPreset[] = [
-  {
-    id: 'test-24h',
-    labelEn: 'Test 24h · 2 GB',
-    labelFa: 'تست ۲۴ ساعته · ۲ گیگ',
-    quotaGb: 2,
-    expiryDays: 1,
-    maxConnections: 1,
-    expiryMode: 'first_connect',
-  },
-  {
-    id: '1m-50g',
-    labelEn: '1 Month · 50 GB',
-    labelFa: '۱ ماهه · ۵۰ گیگ',
-    quotaGb: 50,
-    expiryDays: 30,
-    maxConnections: 2,
-    expiryMode: 'fixed',
-  },
-  {
-    id: '3m-150g',
-    labelEn: '3 Months · 150 GB',
-    labelFa: '۳ ماهه · ۱۵۰ گیگ',
-    quotaGb: 150,
-    expiryDays: 90,
-    maxConnections: 3,
-    expiryMode: 'fixed',
-  },
-  {
-    id: '1m-unlim',
-    labelEn: '1 Month · Unlimited',
-    labelFa: '۱ ماهه · نامحدود',
-    quotaGb: 0,
-    expiryDays: 30,
-    maxConnections: 2,
-    expiryMode: 'fixed',
-  },
-];
-
 export function AdminClients() {
   const { t, lang } = useLanguage();
   const {
     users,
     groups,
+    plans,
     servers,
     createUser,
     bulkCreateUsers,
@@ -118,6 +73,55 @@ export function AdminClients() {
   const [bulkPoolId, setBulkPoolId] = useState<string>('');
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const [rowBusyId, setRowBusyId] = useState<number | null>(null);
+
+  const handleExtendUser = async (user: VpnUser) => {
+    if (rowBusyId !== null) return;
+    setRowBusyId(user.id);
+    try {
+      await extendUser(user.id, 30);
+      notify(lang === 'fa' ? 'اعتبار کاربر ۳۰ روز تمدید شد.' : 'Extended by 30 days.');
+    } catch (err: any) {
+      notify(localizeApiError(err?.message, undefined, lang), 'error');
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleResetUserUsage = async (user: VpnUser) => {
+    if (rowBusyId !== null) return;
+    setRowBusyId(user.id);
+    try {
+      await resetUserUsage(user.id);
+      notify(lang === 'fa' ? 'حجم مصرفی کاربر صفر شد.' : 'Usage reset to 0.');
+    } catch (err: any) {
+      notify(localizeApiError(err?.message, undefined, lang), 'error');
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleToggleUser = async (user: VpnUser) => {
+    if (rowBusyId !== null) return;
+    const wasDisabled = user.status === 'disabled';
+    setRowBusyId(user.id);
+    try {
+      await toggleUser(user.id);
+      notify(
+        wasDisabled
+          ? lang === 'fa'
+            ? 'کاربر فعال شد.'
+            : 'User unlocked.'
+          : lang === 'fa'
+          ? 'کاربر مسدود شد.'
+          : 'User locked.'
+      );
+    } catch (err: any) {
+      notify(localizeApiError(err?.message, undefined, lang), 'error');
+    } finally {
+      setRowBusyId(null);
+    }
+  };
 
   const [isUserModalOpen, setIsUserModalOpen] = useState(false);
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
@@ -134,7 +138,7 @@ export function AdminClients() {
     password: '',
     groupId: '',
     quotaGb: 50,
-    expiryMode: 'fixed' as 'fixed' | 'first_connect',
+    expiryMode: 'fixed' as ExpiryMode,
     expiryDays: 30,
     maxConnections: 2,
     enableUdpGw: true,
@@ -146,7 +150,7 @@ export function AdminClients() {
     count: 5,
     groupId: '',
     quotaGb: 50,
-    expiryMode: 'first_connect' as 'fixed' | 'first_connect',
+    expiryMode: 'first_connect' as ExpiryMode,
     expiryDays: 30,
     maxConnections: 2,
     enableUdpGw: true,
@@ -193,13 +197,29 @@ export function AdminClients() {
     setFormData(prev => ({ ...prev, password: pass }));
   };
 
-  const applyPreset = (preset: PlanPreset) => {
+  const activePlans = useMemo(() => plans.filter(p => p.isActive), [plans]);
+
+  const applyPlanToSingle = (plan: SubscriptionPlan) => {
     setFormData(prev => ({
       ...prev,
-      quotaGb: preset.quotaGb,
-      expiryDays: preset.expiryDays,
-      maxConnections: preset.maxConnections,
-      expiryMode: preset.expiryMode,
+      groupId: plan.groupId ? String(plan.groupId) : prev.groupId,
+      quotaGb: Number((plan.quotaBytes / (1024 * 1024 * 1024)).toFixed(2)),
+      expiryDays: plan.expiryMode === 'unlimited' ? 0 : Math.max(1, plan.expiryDays || 30),
+      maxConnections: plan.maxConnections,
+      expiryMode: plan.expiryMode,
+      enableUdpGw: plan.enableUdpGw,
+    }));
+  };
+
+  const applyPlanToBulk = (plan: SubscriptionPlan) => {
+    setBulkForm(prev => ({
+      ...prev,
+      groupId: plan.groupId ? String(plan.groupId) : prev.groupId,
+      quotaGb: Number((plan.quotaBytes / (1024 * 1024 * 1024)).toFixed(2)),
+      expiryDays: plan.expiryMode === 'unlimited' ? 0 : Math.max(1, plan.expiryDays || 30),
+      maxConnections: plan.maxConnections,
+      expiryMode: plan.expiryMode,
+      enableUdpGw: plan.enableUdpGw,
     }));
   };
 
@@ -225,13 +245,13 @@ export function AdminClients() {
     setEditingUser(u);
     setExpiryDirty(false);
     const rem = getDaysRemaining(u.expiresAt);
-    const daysLeft = rem !== null ? Math.max(1, rem) : u.expiryDays;
+    const daysLeft = u.expiryMode === 'unlimited' ? 30 : rem !== null ? Math.max(1, rem) : Math.max(1, u.expiryDays || 30);
     setFormData({
       name: u.name,
       username: u.username,
       password: u.tunnelPassword || '',
       groupId: u.groupId ? String(u.groupId) : '',
-      quotaGb: Number((u.quotaBytes / (1024 * 1024 * 1024)).toFixed(1)),
+      quotaGb: Number((u.quotaBytes / (1024 * 1024 * 1024)).toFixed(2)),
       expiryMode: u.expiryMode,
       expiryDays: daysLeft,
       maxConnections: u.maxConnections,
@@ -256,8 +276,10 @@ export function AdminClients() {
         enableUdpGw: formData.enableUdpGw,
         note: formData.note.trim(),
       };
-      if (!editingUser || expiryDirty) {
-        payload.expiryDays = Number(formData.expiryDays);
+      if (formData.expiryMode === 'unlimited') {
+        payload.expiryDays = 0;
+      } else if (!editingUser || expiryDirty || editingUser.expiryMode === 'unlimited') {
+        payload.expiryDays = Math.max(1, Number(formData.expiryDays) || 30);
       }
       if (editingUser) {
         await updateUser(editingUser.id, payload);
@@ -268,7 +290,7 @@ export function AdminClients() {
       }
       setIsUserModalOpen(false);
     } catch (err: any) {
-      notify(err?.message || 'Operation failed', 'error');
+      notify(localizeApiError(err?.message, undefined, lang), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -280,6 +302,7 @@ export function AdminClients() {
     try {
       const res = await bulkCreateUsers({
         ...bulkForm,
+        expiryDays: bulkForm.expiryMode === 'unlimited' ? 0 : Math.max(1, Number(bulkForm.expiryDays) || 30),
         groupId: bulkForm.groupId ? Number(bulkForm.groupId) : null,
       });
       setBulkCreated(res.users);
@@ -289,29 +312,34 @@ export function AdminClients() {
           : `${res.count} accounts created successfully.`
       );
     } catch (err: any) {
-      notify(err?.message || 'Bulk generation failed', 'error');
+      notify(localizeApiError(err?.message, undefined, lang), 'error');
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleExportBulkCsv = () => {
-    const header = 'username,password,quotaGb,expiryDays,subUrl';
+    const header = 'username,password,quotaGb,expiryMode,expiryDays,maxConnections,subUrl';
     const rows = bulkCreated.map(u => {
-      const quotaGb = (u.quotaBytes / (1024 * 1024 * 1024)).toFixed(1);
+      const quotaGb = u.quotaBytes > 0 ? (u.quotaBytes / (1024 * 1024 * 1024)).toFixed(2) : 'unlimited';
       const subUrl = `${window.location.origin}/sub/${u.subToken}`;
-      return [u.username, u.tunnelPassword || '', quotaGb, u.expiryDays, subUrl]
+      return [
+        u.username,
+        u.tunnelPassword || '',
+        quotaGb,
+        u.expiryMode,
+        u.expiryMode === 'unlimited' ? 'unlimited' : u.expiryDays,
+        u.maxConnections > 0 ? u.maxConnections : 'unlimited',
+        subUrl,
+      ]
         .map(v => `"${String(v).replace(/"/g, '""')}"`)
         .join(',');
     });
-    const csv = [header, ...rows].join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `nextshield-accounts-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(
+      [header, ...rows].join('\n'),
+      `nextshield-accounts-${new Date().toISOString().slice(0, 10)}.csv`,
+      'text/csv;charset=utf-8;'
+    );
     notify(lang === 'fa' ? 'فایل CSV ذخیره شد.' : 'CSV exported.');
   };
 
@@ -490,9 +518,10 @@ export function AdminClients() {
             <Search className="w-4 h-4 text-zinc-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
             <input
               type="text"
+              aria-label={t('clients.searchPlaceholder')}
               value={query}
               onChange={e => setQuery(e.target.value)}
-              placeholder={t('common.search')}
+              placeholder={t('clients.searchPlaceholder')}
               className="w-full h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg ps-9 pe-8 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
             />
             {query && (
@@ -507,11 +536,12 @@ export function AdminClients() {
             )}
           </div>
 
-          <select
+          <Select
             aria-label={t('clients.group')}
             value={poolFilter}
             onChange={e => setPoolFilter(e.target.value)}
-            className="h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-xs font-medium text-zinc-700 dark:text-zinc-200 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+            wrapperClassName="w-full sm:w-auto sm:min-w-[160px]"
+            className="h-9 text-xs font-medium text-zinc-700 dark:text-zinc-200"
           >
             <option value="all">{t('clients.allPools')}</option>
             <option value="unassigned">{lang === 'fa' ? 'بدون گروه' : 'Unassigned'}</option>
@@ -520,7 +550,7 @@ export function AdminClients() {
                 {g.name}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
 
         <div className="flex items-center gap-1 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 overflow-x-auto">
@@ -605,11 +635,11 @@ export function AdminClients() {
             </button>
 
             <div className="inline-flex items-center gap-1">
-              <select
+              <Select
                 aria-label={t('clients.bulkMovePool')}
                 value={bulkPoolId}
                 onChange={e => setBulkPoolId(e.target.value)}
-                className="h-8 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2 text-xs text-zinc-800 dark:text-zinc-200"
+                className="h-8 border-zinc-200 dark:border-zinc-700 text-xs text-zinc-800 dark:text-zinc-200"
               >
                 <option value="">{t('clients.bulkMovePool')}...</option>
                 <option value="none">{lang === 'fa' ? 'بدون گروه' : 'Unassigned'}</option>
@@ -618,7 +648,7 @@ export function AdminClients() {
                     {g.name}
                   </option>
                 ))}
-              </select>
+              </Select>
               {bulkPoolId && (
                 <button
                   type="button"
@@ -648,9 +678,148 @@ export function AdminClients() {
         </div>
       )}
 
-      {/* Users Table */}
+      {/* Users Table (Desktop) & Stacked Cards (Mobile) */}
       <Card className="p-0 overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Mobile Stacked Cards */}
+        <div className="md:hidden divide-y divide-zinc-200 dark:divide-zinc-800">
+          {paginatedUsers.length === 0 ? (
+            <div className="px-5 py-12 text-center">
+              <p className="text-sm text-zinc-500 dark:text-zinc-400">{t('clients.empty')}</p>
+              <button
+                type="button"
+                onClick={openAddModal}
+                className="mt-3 h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t('clients.add')}</span>
+              </button>
+            </div>
+          ) : (
+            paginatedUsers.map(user => {
+              const grp = groups.find(g => g.id === user.groupId);
+              const ratio = user.quotaBytes > 0 ? (user.usedBytes || 0) / user.quotaBytes : 0;
+              const meta = statusMeta(user.status);
+              const isSelected = selectedIds.includes(user.id);
+              const isRowBusy = rowBusyId === user.id;
+              return (
+                <div
+                  key={user.id}
+                  className={`p-4 space-y-3 ${isSelected ? 'bg-emerald-500/5 dark:bg-emerald-500/10' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${user.username}`}
+                        checked={isSelected}
+                        onChange={() => toggleSelectOne(user.id)}
+                        className="w-4 h-4 mt-1 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-medium text-sm text-zinc-950 dark:text-zinc-50 truncate">
+                          {user.name}
+                        </div>
+                        <div className="text-xs text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
+                          <span dir="ltr" className="font-mono">
+                            {user.username}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{grp?.name || '—'}</span>
+                        </div>
+                      </div>
+                    </div>
+                    <span className={`text-xs font-medium whitespace-nowrap shrink-0 ${meta.cls}`}>
+                      {meta.label}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                    <span dir="ltr" className="font-mono tabular-nums">
+                      {formatBytes(user.usedBytes)} /{' '}
+                      {user.quotaBytes > 0 ? formatBytes(user.quotaBytes) : t('common.unlimited')}
+                    </span>
+                    <span className="tabular-nums">
+                      {user.expiryMode === 'unlimited'
+                        ? `${t('sub.unlimitedExpiry')} (∞)`
+                        : user.expiryMode === 'first_connect' && !user.expiresAt
+                        ? `${user.expiryDays} ${t('common.days')}`
+                        : formatDate(user.expiresAt, lang)}
+                    </span>
+                  </div>
+
+                  {user.quotaBytes > 0 && (
+                    <div className="w-full h-1.5 bg-zinc-200 dark:bg-zinc-800 rounded-full overflow-hidden">
+                      <div
+                        className={`h-full rounded-full ${
+                          ratio >= 0.9 ? 'bg-rose-600' : ratio >= 0.75 ? 'bg-amber-500' : 'bg-emerald-600'
+                        }`}
+                        style={{ width: `${Math.min(100, ratio * 100)}%` }}
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-1 pt-1 border-t border-zinc-200/70 dark:border-zinc-800/70">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCard(user)}
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                      aria-label={t('clients.copyCard')}
+                    >
+                      <Copy className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQrUser(user)}
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                      aria-label={t('clients.qrConfig')}
+                    >
+                      <QrCode className="w-4 h-4" />
+                    </button>
+                    {user.expiryMode !== 'unlimited' && (
+                      <button
+                        type="button"
+                        disabled={isRowBusy}
+                        onClick={() => void handleExtendUser(user)}
+                        className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-emerald-600 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-50"
+                        aria-label={t('clients.extend30')}
+                      >
+                        <CalendarPlus className="w-4 h-4" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isRowBusy}
+                      onClick={() => void handleToggleUser(user)}
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-amber-600 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-50"
+                      aria-label={user.status === 'disabled' ? t('clients.unlock') : t('clients.lock')}
+                    >
+                      {user.status === 'disabled' ? <Unlock className="w-4 h-4" /> : <Lock className="w-4 h-4" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(user)}
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                      aria-label={t('common.edit')}
+                    >
+                      <Edit2 className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteUser(user)}
+                      className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-rose-500 hover:bg-rose-500/10"
+                      aria-label={t('common.delete')}
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-start border-collapse">
             <thead>
               <tr className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-100/60 dark:bg-zinc-900/90 text-xs font-medium text-zinc-500 dark:text-zinc-400">
@@ -663,12 +832,12 @@ export function AdminClients() {
                     className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600 focus:ring-emerald-500"
                   />
                 </th>
-                <th className="px-4 py-3 text-start">{t('clients.name')}</th>
-                <th className="px-4 py-3 text-start">{t('clients.group')}</th>
-                <th className="px-4 py-3 text-start">{t('clients.quota').split('(')[0]}</th>
-                <th className="px-4 py-3 text-start">{t('clients.expiryMode')}</th>
-                <th className="px-4 py-3 text-start">{lang === 'fa' ? 'وضعیت' : 'Status'}</th>
-                <th className="px-4 py-3 text-end">{lang === 'fa' ? 'عملیات' : 'Actions'}</th>
+                <th className="px-3 py-3 text-start">{t('clients.name')}</th>
+                <th className="px-3 py-3 text-start whitespace-nowrap">{t('clients.group')}</th>
+                <th className="px-3 py-3 text-start">{t('clients.quota').split('(')[0]}</th>
+                <th className="px-3 py-3 text-start">{t('clients.expiryMode')}</th>
+                <th className="px-3 py-3 text-start">{lang === 'fa' ? 'وضعیت' : 'Status'}</th>
+                <th className="px-3 py-3 text-end">{lang === 'fa' ? 'عملیات' : 'Actions'}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800 text-sm">
@@ -713,23 +882,24 @@ export function AdminClients() {
                         />
                       </td>
 
-                      <td className="px-4 py-3.5">
-                        <div className="font-medium text-zinc-950 dark:text-zinc-50">{user.name}</div>
-                        <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 flex items-center gap-2">
+                      <td className="px-3 py-3">
+                        <div className="font-medium text-zinc-950 dark:text-zinc-50 truncate max-w-[170px]">{user.name}</div>
+                        <div className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 flex items-center gap-1.5 whitespace-nowrap">
                           <span className="font-mono" dir="ltr">{user.username}</span>
                           <span aria-hidden="true">·</span>
                           <span className="tabular-nums">
-                            {user.activeSessions || 0}/{user.maxConnections} {lang === 'fa' ? 'دستگاه' : 'conn'}
+                            {user.activeSessions || 0}/{user.maxConnections > 0 ? user.maxConnections : '∞'}{' '}
+                            {lang === 'fa' ? 'دستگاه' : 'conn'}
                           </span>
                         </div>
                       </td>
 
-                      <td className="px-4 py-3.5 text-zinc-700 dark:text-zinc-300 text-xs">
+                      <td className="px-2.5 py-3 text-zinc-700 dark:text-zinc-300 text-xs whitespace-nowrap max-w-[140px] truncate" title={grp?.name || undefined}>
                         {grp?.name || '—'}
                       </td>
 
-                      <td className="px-4 py-3.5">
-                        <div dir="ltr" className="text-xs tabular-nums text-zinc-900 dark:text-zinc-100 inline-block">
+                      <td className="px-2.5 py-3">
+                        <div dir="ltr" className="text-xs tabular-nums text-zinc-900 dark:text-zinc-100 inline-block whitespace-nowrap">
                           <span className="font-mono">{formatBytes(user.usedBytes)}</span>
                           {' / '}
                           {user.quotaBytes > 0 ? (
@@ -739,7 +909,7 @@ export function AdminClients() {
                           )}
                         </div>
                         {user.quotaBytes > 0 && (
-                          <div className="w-28 h-1.5 bg-zinc-200 dark:bg-zinc-800 rounded-full mt-1.5 overflow-hidden">
+                          <div className="w-24 h-1.5 bg-zinc-200 dark:bg-zinc-800 rounded-full mt-1.5 overflow-hidden">
                             <div
                               className={`h-full rounded-full ${
                                 ratio >= 0.9 ? 'bg-rose-600' : ratio >= 0.75 ? 'bg-amber-500' : 'bg-emerald-600'
@@ -750,14 +920,16 @@ export function AdminClients() {
                         )}
                       </td>
 
-                      <td className="px-4 py-3.5 text-xs">
+                      <td className="px-2.5 py-3 text-xs">
                         <div className="font-medium tabular-nums text-zinc-800 dark:text-zinc-200 whitespace-nowrap">
-                          {user.expiryMode === 'first_connect' && !user.expiresAt
+                          {user.expiryMode === 'unlimited'
+                            ? `${t('sub.unlimitedExpiry')} (∞)`
+                            : user.expiryMode === 'first_connect' && !user.expiresAt
                             ? `${user.expiryDays} ${t('common.days')} · ${lang === 'fa' ? 'اولین اتصال' : '1st connect'}`
                             : formatDate(user.expiresAt, lang)}
                         </div>
-                        {daysRem !== null && (
-                          <div className="text-zinc-500 dark:text-zinc-400 mt-0.5 tabular-nums">
+                        {user.expiryMode !== 'unlimited' && daysRem !== null && (
+                          <div className="text-zinc-500 dark:text-zinc-400 mt-0.5 tabular-nums whitespace-nowrap">
                             {daysRem > 0
                               ? `${daysRem} ${t('common.days')}`
                               : lang === 'fa'
@@ -771,8 +943,8 @@ export function AdminClients() {
                         <span className={`text-xs font-medium whitespace-nowrap ${meta.cls}`}>{meta.label}</span>
                       </td>
 
-                      <td className="px-4 py-3.5">
-                        <div className="flex items-center justify-end gap-1">
+                      <td className="px-2.5 py-3">
+                        <div className="flex items-center justify-end gap-0.5">
                           <button
                             type="button"
                             onClick={() => handleCopyCard(user)}
@@ -793,31 +965,23 @@ export function AdminClients() {
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              try {
-                                await extendUser(user.id, 30);
-                                notify(lang === 'fa' ? 'اعتبار کاربر ۳۰ روز تمدید شد.' : 'Extended by 30 days.');
-                              } catch (err: any) {
-                                notify(err?.message || 'Error', 'error');
-                              }
-                            }}
-                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
-                            title={t('clients.extend30')}
+                            disabled={rowBusyId === user.id || user.expiryMode === 'unlimited'}
+                            onClick={() => void handleExtendUser(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-emerald-600 dark:hover:text-emerald-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-35 transition-colors"
+                            title={
+                              user.expiryMode === 'unlimited'
+                                ? t('sub.unlimitedExpiry')
+                                : t('clients.extend30')
+                            }
                             aria-label={t('clients.extend30')}
                           >
                             <CalendarPlus className="w-4 h-4" />
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              try {
-                                await resetUserUsage(user.id);
-                                notify(lang === 'fa' ? 'حجم مصرفی کاربر صفر شد.' : 'Usage reset to 0.');
-                              } catch (err: any) {
-                                notify(err?.message || 'Error', 'error');
-                              }
-                            }}
-                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            disabled={rowBusyId === user.id}
+                            onClick={() => void handleResetUserUsage(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors"
                             title={t('clients.resetUsage')}
                             aria-label={t('clients.resetUsage')}
                           >
@@ -825,23 +989,9 @@ export function AdminClients() {
                           </button>
                           <button
                             type="button"
-                            onClick={async () => {
-                              try {
-                                await toggleUser(user.id);
-                                notify(
-                                  user.status === 'disabled'
-                                    ? lang === 'fa'
-                                      ? 'کاربر فعال شد.'
-                                      : 'User unlocked.'
-                                    : lang === 'fa'
-                                    ? 'کاربر مسدود شد.'
-                                    : 'User locked.'
-                                );
-                              } catch (err: any) {
-                                notify(err?.message || 'Error', 'error');
-                              }
-                            }}
-                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 transition-colors"
+                            disabled={rowBusyId === user.id}
+                            onClick={() => void handleToggleUser(user)}
+                            className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-zinc-500 hover:text-amber-600 dark:hover:text-amber-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors"
                             title={user.status === 'disabled' ? t('clients.unlock') : t('clients.lock')}
                             aria-label={user.status === 'disabled' ? t('clients.unlock') : t('clients.lock')}
                           >
@@ -942,32 +1092,45 @@ export function AdminClients() {
         <form id="nextshield-user-form" onSubmit={handleSaveUser} className="space-y-4">
           {!editingUser && (
             <div className="space-y-2 pb-1">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400">
-                <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
-                <span>{t('clients.presets')}</span>
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>{t('clients.presets')}</span>
+                </span>
+                <Link
+                  to="/admin/plans"
+                  onClick={() => setIsUserModalOpen(false)}
+                  className="text-emerald-600 dark:text-emerald-400 hover:underline text-[11px]"
+                >
+                  {t('plans.manage')}
+                </Link>
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {PLAN_PRESETS.map(preset => {
-                  const active =
-                    formData.quotaGb === preset.quotaGb &&
-                    formData.expiryDays === preset.expiryDays &&
-                    formData.expiryMode === preset.expiryMode;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => applyPreset(preset)}
-                      className={`px-2.5 py-2 rounded-lg border text-xs font-medium transition-colors text-center whitespace-nowrap ${
-                        active
-                          ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700'
-                      }`}
-                    >
-                      {lang === 'fa' ? preset.labelFa : preset.labelEn}
-                    </button>
-                  );
-                })}
-              </div>
+              {activePlans.length > 0 && (
+                <div className="grid grid-cols-2 gap-2">
+                  {activePlans.map(plan => {
+                    const planGb = Number((plan.quotaBytes / (1024 * 1024 * 1024)).toFixed(2));
+                    const active =
+                      formData.quotaGb === planGb &&
+                      formData.expiryDays === plan.expiryDays &&
+                      formData.expiryMode === plan.expiryMode &&
+                      formData.maxConnections === plan.maxConnections;
+                    return (
+                      <button
+                        key={plan.id}
+                        type="button"
+                        onClick={() => applyPlanToSingle(plan)}
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors text-center truncate ${
+                          active
+                            ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700'
+                        }`}
+                      >
+                        {plan.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1037,11 +1200,12 @@ export function AdminClients() {
               <label htmlFor="client-group" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                 {t('clients.group')}
               </label>
-              <select
+              <Select
                 id="client-group"
+                wrapperClassName="w-full"
+                className="h-10"
                 value={formData.groupId}
                 onChange={e => setFormData({ ...formData, groupId: e.target.value })}
-                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
               >
                 <option value="">{lang === 'fa' ? 'بدون گروه' : 'Unassigned'}</option>
                 {groups.map(g => (
@@ -1049,28 +1213,34 @@ export function AdminClients() {
                     {g.name} ({g.serverIds.length})
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
 
             <div className="space-y-1.5">
               <label htmlFor="client-expiry-mode" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
                 {t('clients.expiryMode')}
               </label>
-              <select
+              <Select
                 id="client-expiry-mode"
+                wrapperClassName="w-full"
+                className="h-10"
                 value={formData.expiryMode}
                 onChange={e => {
-                  const nextMode = e.target.value as 'fixed' | 'first_connect';
-                  setFormData({ ...formData, expiryMode: nextMode });
-                  if (editingUser && nextMode !== editingUser.expiryMode && nextMode === 'fixed' && !editingUser.expiresAt) {
+                  const nextMode = e.target.value as ExpiryMode;
+                  setFormData(prev => ({
+                    ...prev,
+                    expiryMode: nextMode,
+                    expiryDays: nextMode === 'unlimited' ? 0 : Math.max(1, prev.expiryDays || 30),
+                  }));
+                  if (editingUser && nextMode !== editingUser.expiryMode) {
                     setExpiryDirty(true);
                   }
                 }}
-                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
               >
                 <option value="fixed">{t('clients.expiryFixed')}</option>
                 <option value="first_connect">{t('clients.expiryFirstConnect')}</option>
-              </select>
+                <option value="unlimited">{t('clients.expiryUnlimited')}</option>
+              </Select>
             </div>
           </div>
 
@@ -1088,7 +1258,7 @@ export function AdminClients() {
                 id="client-quota"
                 required
                 min={0}
-                step="0.5"
+                step="any"
                 type="number"
                 dir="ltr"
                 value={formData.quotaGb}
@@ -1103,28 +1273,35 @@ export function AdminClients() {
               </label>
               <input
                 id="client-expiry-days"
-                required
-                min={1}
+                required={formData.expiryMode !== 'unlimited'}
+                disabled={formData.expiryMode === 'unlimited'}
+                min={formData.expiryMode === 'unlimited' ? 0 : 1}
                 max={3650}
                 type="number"
                 dir="ltr"
-                value={formData.expiryDays}
+                placeholder={formData.expiryMode === 'unlimited' ? '∞' : '30'}
+                value={formData.expiryMode === 'unlimited' ? '' : formData.expiryDays}
                 onChange={e => {
                   setFormData({ ...formData, expiryDays: Number(e.target.value) });
                   setExpiryDirty(true);
                 }}
-                className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+                className="w-full h-10 bg-white dark:bg-zinc-900 disabled:opacity-50 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
               />
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="client-max-connections" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">
-                {t('clients.connections')}
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="client-max-connections" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">
+                  {t('clients.connections')}
+                </label>
+                <span className="text-[11px] text-zinc-400 whitespace-nowrap">
+                  {lang === 'fa' ? '۰ = نامحدود' : '0 = unlim.'}
+                </span>
+              </div>
               <input
                 id="client-max-connections"
                 required
-                min={1}
+                min={0}
                 max={100}
                 type="number"
                 dir="ltr"
@@ -1160,7 +1337,25 @@ export function AdminClients() {
 
           <div className="flex items-start gap-2.5 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
             <ShieldAlert className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-            <span>{t('clients.shellNotice')}</span>
+            <span>
+              {lang === 'fa' ? (
+                <>
+                  تمام کاربران با پوسته محدود{' '}
+                  <code dir="ltr" className="inline-block font-mono px-1 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800">
+                    /usr/sbin/nologin
+                  </code>{' '}
+                  ساخته می‌شوند و هیچ دسترسی ترمینالی به سرور ندارند.
+                </>
+              ) : (
+                <>
+                  Accounts are locked to{' '}
+                  <code dir="ltr" className="inline-block font-mono px-1 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800">
+                    /usr/sbin/nologin
+                  </code>{' '}
+                  with zero interactive shell access.
+                </>
+              )}
+            </span>
           </div>
         </form>
       </Modal>
@@ -1179,7 +1374,7 @@ export function AdminClients() {
                 onClick={() => setIsBulkModalOpen(false)}
                 className="h-9 px-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-sm font-medium text-zinc-700 dark:text-zinc-300 inline-flex items-center justify-center"
               >
-                {t('common.cancel')}
+                {t('common.close')}
               </button>
               <button
                 type="button"
@@ -1242,6 +1437,48 @@ export function AdminClients() {
           </div>
         ) : (
           <form id="nextshield-bulk-form" onSubmit={handleBulkSubmit} className="space-y-4">
+            {activePlans.length > 0 && (
+              <div className="space-y-2 pb-1">
+                <div className="flex items-center justify-between gap-2 text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-emerald-500" />
+                    <span>{t('clients.presets')}</span>
+                  </span>
+                  <Link
+                    to="/admin/plans"
+                    onClick={() => setIsBulkModalOpen(false)}
+                    className="text-emerald-600 dark:text-emerald-400 hover:underline text-[11px]"
+                  >
+                    {t('plans.manage')}
+                  </Link>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {activePlans.map(plan => {
+                    const planGb = Number((plan.quotaBytes / (1024 * 1024 * 1024)).toFixed(2));
+                    const active =
+                      bulkForm.quotaGb === planGb &&
+                      bulkForm.expiryDays === plan.expiryDays &&
+                      bulkForm.expiryMode === plan.expiryMode &&
+                      bulkForm.maxConnections === plan.maxConnections;
+                    return (
+                      <button
+                        key={plan.id}
+                        type="button"
+                        onClick={() => applyPlanToBulk(plan)}
+                        className={`px-3 py-2 rounded-lg border text-xs font-medium transition-colors text-center truncate ${
+                          active
+                            ? 'border-emerald-500 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 text-zinc-700 dark:text-zinc-300 hover:border-zinc-300 dark:hover:border-zinc-700'
+                        }`}
+                      >
+                        {plan.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
               <div className="space-y-1.5">
                 <label htmlFor="bulk-prefix" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.bulkPrefix')}</label>
@@ -1274,29 +1511,39 @@ export function AdminClients() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
               <div className="space-y-1.5">
                 <label htmlFor="bulk-group" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.group')}</label>
-                <select
+                <Select
                   id="bulk-group"
+                  wrapperClassName="w-full"
+                  className="h-10"
                   value={bulkForm.groupId}
                   onChange={e => setBulkForm({ ...bulkForm, groupId: e.target.value })}
-                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100"
                 >
                   <option value="">{lang === 'fa' ? 'بدون گروه' : 'Unassigned'}</option>
                   {groups.map(g => (
                     <option key={g.id} value={g.id}>{g.name}</option>
                   ))}
-                </select>
+                </Select>
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="bulk-expiry-mode" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('clients.expiryMode')}</label>
-                <select
+                <Select
                   id="bulk-expiry-mode"
+                  wrapperClassName="w-full"
+                  className="h-10"
                   value={bulkForm.expiryMode}
-                  onChange={e => setBulkForm({ ...bulkForm, expiryMode: e.target.value as 'fixed' | 'first_connect' })}
-                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-900 dark:text-zinc-100"
+                  onChange={e => {
+                    const nextMode = e.target.value as ExpiryMode;
+                    setBulkForm(prev => ({
+                      ...prev,
+                      expiryMode: nextMode,
+                      expiryDays: nextMode === 'unlimited' ? 0 : Math.max(1, prev.expiryDays || 30),
+                    }));
+                  }}
                 >
                   <option value="first_connect">{t('clients.expiryFirstConnect')}</option>
                   <option value="fixed">{t('clients.expiryFixed')}</option>
-                </select>
+                  <option value="unlimited">{t('clients.expiryUnlimited')}</option>
+                </Select>
               </div>
             </div>
 
@@ -1310,6 +1557,7 @@ export function AdminClients() {
                   id="bulk-quota"
                   required
                   min={0}
+                  step="any"
                   type="number"
                   dir="ltr"
                   value={bulkForm.quotaGb}
@@ -1321,21 +1569,28 @@ export function AdminClients() {
                 <label htmlFor="bulk-expiry-days" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.expiresDays')}</label>
                 <input
                   id="bulk-expiry-days"
-                  required
-                  min={1}
+                  required={bulkForm.expiryMode !== 'unlimited'}
+                  disabled={bulkForm.expiryMode === 'unlimited'}
+                  min={bulkForm.expiryMode === 'unlimited' ? 0 : 1}
+                  max={3650}
                   type="number"
                   dir="ltr"
-                  value={bulkForm.expiryDays}
+                  placeholder={bulkForm.expiryMode === 'unlimited' ? '∞' : '30'}
+                  value={bulkForm.expiryMode === 'unlimited' ? '' : bulkForm.expiryDays}
                   onChange={e => setBulkForm({ ...bulkForm, expiryDays: Number(e.target.value) })}
-                  className="w-full h-10 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100"
+                  className="w-full h-10 bg-white dark:bg-zinc-900 disabled:opacity-50 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono tabular-nums text-zinc-900 dark:text-zinc-100"
                 />
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="bulk-max-connections" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block whitespace-nowrap">{t('clients.connections')}</label>
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="bulk-max-connections" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 whitespace-nowrap">{t('clients.connections')}</label>
+                  <span className="text-[11px] text-zinc-400 whitespace-nowrap">{lang === 'fa' ? '۰ = نامحدود' : '0 = unlim.'}</span>
+                </div>
                 <input
                   id="bulk-max-connections"
                   required
-                  min={1}
+                  min={0}
+                  max={100}
                   type="number"
                   dir="ltr"
                   value={bulkForm.maxConnections}
@@ -1391,16 +1646,57 @@ export function AdminClients() {
                 <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1.5">
                   <Link2 className="w-3.5 h-3.5 text-emerald-500" />
                   <span>{t('clients.publicLink')}</span>
+                  {qrUser.subEnabled === false && (
+                    <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-600 dark:text-rose-400">
+                      {lang === 'fa' ? 'غیرفعال' : 'Disabled'}
+                    </span>
+                  )}
                 </span>
-                <button
-                  type="button"
-                  disabled={rotatingSub}
-                  onClick={() => handleRotateSub(qrUser)}
-                  className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3 h-3 ${rotatingSub ? 'animate-spin' : ''}`} />
-                  <span>{t('clients.rotateSub')}</span>
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={rotatingSub}
+                    onClick={async () => {
+                      setRotatingSub(true);
+                      try {
+                        const nextVal = qrUser.subEnabled === false;
+                        await updateUser(qrUser.id, { subEnabled: nextVal });
+                        setQrUser(prev => (prev ? { ...prev, subEnabled: nextVal } : prev));
+                        notify(
+                          nextVal
+                            ? lang === 'fa'
+                              ? 'لینک عمومی اشتراک فعال شد.'
+                              : 'Public subscription link enabled.'
+                            : lang === 'fa'
+                            ? 'لینک عمومی اشتراک غیرفعال شد.'
+                            : 'Public subscription link disabled.'
+                        );
+                      } catch (err: any) {
+                        notify(localizeApiError(err?.message, undefined, lang), 'error');
+                      } finally {
+                        setRotatingSub(false);
+                      }
+                    }}
+                    className="text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:underline disabled:opacity-50"
+                  >
+                    {qrUser.subEnabled === false
+                      ? lang === 'fa'
+                        ? 'فعال‌سازی لینک'
+                        : 'Enable Link'
+                      : lang === 'fa'
+                      ? 'غیرفعال‌سازی لینک'
+                      : 'Disable Link'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={rotatingSub}
+                    onClick={() => handleRotateSub(qrUser)}
+                    className="text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${rotatingSub ? 'animate-spin' : ''}`} />
+                    <span>{t('clients.rotateSub')}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="flex items-center gap-1.5 bg-zinc-100 dark:bg-zinc-900 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800" dir="ltr">
@@ -1455,23 +1751,33 @@ export function AdminClients() {
                         <span className="font-medium text-zinc-900 dark:text-zinc-100">{srv.name}</span>
                         <span className="text-xs font-mono text-zinc-500" dir="ltr">{srv.ip}:{srv.sshPort}</span>
                       </div>
-                      <div className="flex justify-center bg-white p-3 rounded-lg w-fit mx-auto border border-zinc-200">
-                        <QRCode value={uri} size={140} />
-                      </div>
-                      <div className="flex items-center gap-2 bg-zinc-100 dark:bg-zinc-900 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800" dir="ltr">
-                        <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 truncate flex-1">
-                          {uri}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyText(uri)}
-                          aria-label={t('common.copy')}
-                          title={t('common.copy')}
-                          className="p-1.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      {uri ? (
+                        <>
+                          <div className="flex justify-center bg-white p-3 rounded-lg w-fit mx-auto border border-zinc-200">
+                            <QRCode value={uri} size={140} />
+                          </div>
+                          <div className="flex items-center gap-2 bg-zinc-100 dark:bg-zinc-900 p-2 rounded-lg border border-zinc-200 dark:border-zinc-800" dir="ltr">
+                            <code className="text-xs font-mono text-emerald-700 dark:text-emerald-400 truncate flex-1">
+                              {uri}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyText(uri)}
+                              aria-label={t('common.copy')}
+                              title={t('common.copy')}
+                              className="p-1.5 rounded bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="text-xs text-amber-600 dark:text-amber-400">
+                          {lang === 'fa'
+                            ? 'رمز تونل این کاربر در دسترس نیست؛ رمز جدید تنظیم کنید.'
+                            : 'Tunnel password is unavailable; set a new password to generate QR.'}
+                        </p>
+                      )}
                     </div>
                   );
                 })}

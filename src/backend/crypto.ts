@@ -247,28 +247,101 @@ export function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
+export const CONTROL_PLANE_KEY_COMMENT = 'nextshield-control-plane';
+
+function sshWireString(data: Buffer | string): Buffer {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8');
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(buf.length, 0);
+  return Buffer.concat([len, buf]);
+}
+
+function encodeOpenSshEd25519PrivateKey(
+  rawPrivSeed: Buffer,
+  rawPub: Buffer,
+  pubWireBlob: Buffer,
+  comment: string
+): string {
+  const magic = Buffer.from('openssh-key-v1\0', 'ascii');
+  const numKeys = Buffer.alloc(4);
+  numKeys.writeUInt32BE(1, 0);
+
+  const checkInt = crypto.randomBytes(4);
+  const privInnerParts: Buffer[] = [
+    checkInt,
+    checkInt,
+    sshWireString('ssh-ed25519'),
+    sshWireString(rawPub),
+    sshWireString(Buffer.concat([rawPrivSeed, rawPub])),
+    sshWireString(comment),
+  ];
+  let privBlock = Buffer.concat(privInnerParts);
+  const padLen = (8 - (privBlock.length % 8)) % 8;
+  if (padLen > 0) {
+    const pad = Buffer.alloc(padLen);
+    for (let i = 0; i < padLen; i++) pad[i] = i + 1;
+    privBlock = Buffer.concat([privBlock, pad]);
+  }
+
+  const fullBlob = Buffer.concat([
+    magic,
+    sshWireString('none'),
+    sshWireString('none'),
+    sshWireString(''),
+    numKeys,
+    sshWireString(pubWireBlob),
+    sshWireString(privBlock),
+  ]);
+
+  const b64 = fullBlob.toString('base64');
+  const wrapped = b64.match(/.{1,70}/g)?.join('\n') || b64;
+  return `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrapped}\n-----END OPENSSH PRIVATE KEY-----\n`;
+}
+
+/**
+ * Convert legacy PKCS#8 Ed25519 PEM private keys ("BEGIN PRIVATE KEY") to
+ * OpenSSH v1 format ("BEGIN OPENSSH PRIVATE KEY") natively supported by ssh2/node-ssh.
+ */
+export function normalizeSshPrivateKey(privateKey: string, comment = CONTROL_PLANE_KEY_COMMENT): string {
+  const trimmed = privateKey.trim();
+  if (!trimmed.startsWith('-----BEGIN PRIVATE KEY-----')) {
+    return privateKey;
+  }
+  try {
+    const privObj = crypto.createPrivateKey(trimmed);
+    if (privObj.asymmetricKeyType !== 'ed25519') {
+      return privateKey;
+    }
+    const pubObj = crypto.createPublicKey(privObj);
+    const pkcs8Der = privObj.export({ type: 'pkcs8', format: 'der' }) as Buffer;
+    const spkiDer = pubObj.export({ type: 'spki', format: 'der' }) as Buffer;
+    const rawPrivSeed = pkcs8Der.subarray(pkcs8Der.length - 32);
+    const rawPub = spkiDer.subarray(spkiDer.length - 32);
+    const pubWireBlob = Buffer.concat([sshWireString('ssh-ed25519'), sshWireString(rawPub)]);
+    return encodeOpenSshEd25519PrivateKey(rawPrivSeed, rawPub, pubWireBlob, comment);
+  } catch {
+    return privateKey;
+  }
+}
+
 /**
  * Generate a dedicated Ed25519 SSH keypair for control-plane-to-node authentication.
- * Produces a PKCS#8 PEM private key (natively supported by ssh2/node-ssh),
+ * Produces an OpenSSH v1 private key (natively supported by ssh2/node-ssh),
  * an RFC 8709 OpenSSH authorized_keys public key line, and its SHA256 fingerprint.
  */
-export function generateEd25519SshKeyPair(comment = 'nexus-control-plane'): {
+export function generateEd25519SshKeyPair(comment = CONTROL_PLANE_KEY_COMMENT): {
   privateKeyPem: string;
   publicKeyOpenSsh: string;
   fingerprint: string;
 } {
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
-  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  const pkcs8Der = privateKey.export({ type: 'pkcs8', format: 'der' }) as Buffer;
   const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+  const rawPrivSeed = pkcs8Der.subarray(pkcs8Der.length - 32);
   const rawPub = spkiDer.subarray(spkiDer.length - 32);
 
-  const keyType = Buffer.from('ssh-ed25519', 'ascii');
-  const lenType = Buffer.alloc(4);
-  lenType.writeUInt32BE(keyType.length, 0);
-  const lenKey = Buffer.alloc(4);
-  lenKey.writeUInt32BE(rawPub.length, 0);
-
-  const wireBlob = Buffer.concat([lenType, keyType, lenKey, rawPub]);
+  const wireBlob = Buffer.concat([sshWireString('ssh-ed25519'), sshWireString(rawPub)]);
+  const privateKeyPem = encodeOpenSshEd25519PrivateKey(rawPrivSeed, rawPub, wireBlob, comment);
   const publicKeyOpenSsh = `ssh-ed25519 ${wireBlob.toString('base64')} ${comment}`;
   const fingerprint = `SHA256:${crypto
     .createHash('sha256')

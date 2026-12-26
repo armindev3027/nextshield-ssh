@@ -60,7 +60,7 @@ test('crypto: scrypt password hashing & Ed25519 keypair generation', () => {
   assert.equal(verifyPassword('WrongPass!99', hash), false);
 
   const kp = generateEd25519SshKeyPair('nexus-test');
-  assert.ok(kp.privateKeyPem.includes('BEGIN PRIVATE KEY'));
+  assert.ok(kp.privateKeyPem.includes('BEGIN OPENSSH PRIVATE KEY'));
   assert.ok(kp.publicKeyOpenSsh.startsWith('ssh-ed25519 '));
   assert.ok(kp.fingerprint.startsWith('SHA256:'));
 });
@@ -115,6 +115,12 @@ test('rules: evaluateClusterSessionLimits enforces global maxConnections across 
   assert.equal(excess[0].username, 'alice');
   assert.equal(excess[0].serverId, 3);
   assert.equal(excess[0].pid, 303);
+
+  // maxConnections === 0 means unlimited — never kick any session
+  const unlimLimits = new Map<string, number>([['alice', 0], ['bob', 0]]);
+  const unlimResult = evaluateClusterSessionLimits(sessions, unlimLimits);
+  assert.equal(unlimResult.kept.length, 4);
+  assert.equal(unlimResult.excess.length, 0);
 });
 
 test('rules: buildBatchUserSyncScript generates single atomic chpasswd script and rejects shell injection', () => {
@@ -131,7 +137,7 @@ test('rules: buildBatchUserSyncScript generates single atomic chpasswd script an
       username: 'vpn_beta',
       password: 'BetaPass#2',
       expiresAt: null,
-      maxConnections: 1,
+      maxConnections: 0,
       quotaBytes: 0,
       locked: true,
     },
@@ -139,6 +145,14 @@ test('rules: buildBatchUserSyncScript generates single atomic chpasswd script an
 
   assert.ok(script.includes('useradd -M -s /usr/sbin/nologin -G nexus-vpn vpn_alpha'));
   assert.ok(script.includes('usermod -L vpn_beta'));
+  assert.ok(script.includes('chage -E -1 vpn_beta'));
+  assert.ok(script.includes(Buffer.from(JSON.stringify({
+    username: 'vpn_beta',
+    maxConnections: 0,
+    quotaBytes: 0,
+    expiresAt: null,
+    locked: true,
+  }), 'utf8').toString('base64')));
   assert.ok(script.includes('| chpasswd'));
   assert.ok(script.includes('iptables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN'));
   assert.ok(script.includes('ip6tables -A NEXUS_QUOTA -m owner --uid-owner "$U_UID" -j RETURN'));

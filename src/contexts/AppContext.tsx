@@ -11,6 +11,7 @@ import {
   LiveSession,
   NodeGroup,
   Server,
+  SubscriptionPlan,
   SystemOverview,
   VpnUser,
 } from '../types';
@@ -28,6 +29,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   securityEnforceNoLoginShell: true,
   defaultMaxConnections: 2,
   sshBanner: 'Authorized SSH tunnel connections only.',
+  renewalUrl: '',
 };
 
 interface AppContextType {
@@ -40,6 +42,7 @@ interface AppContextType {
   overview: SystemOverview | null;
   servers: Server[];
   groups: NodeGroup[];
+  plans: SubscriptionPlan[];
   users: VpnUser[];
   sessions: LiveSession[];
   logs: AppLog[];
@@ -85,6 +88,19 @@ interface AppContextType {
   createGroup: (payload: { name: string; description: string; serverIds: number[] }) => Promise<void>;
   updateGroup: (id: number, payload: { name: string; description: string; serverIds: number[] }) => Promise<void>;
   deleteGroup: (id: number) => Promise<void>;
+
+  createPlan: (payload: Record<string, unknown>) => Promise<SubscriptionPlan>;
+  updatePlan: (id: number, payload: Record<string, unknown>) => Promise<SubscriptionPlan>;
+  deletePlan: (id: number) => Promise<void>;
+
+  toggleMySub: (enabled?: boolean) => Promise<boolean>;
+  rotateMySub: () => Promise<string>;
+  rotateMyPassword: (newPassword?: string) => Promise<{
+    tunnelPassword: string;
+    kickedSessions: number;
+    syncedNodes: number;
+    queuedNodes: number;
+  }>;
 
   refreshSessions: (forceRefresh?: boolean) => Promise<void>;
   disconnectSession: (sessionId: string) => Promise<void>;
@@ -192,6 +208,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [overview, setOverview] = useState<SystemOverview | null>(null);
   const [servers, setServers] = useState<Server[]>([]);
   const [groups, setGroups] = useState<NodeGroup[]>([]);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
   const [users, setUsers] = useState<VpnUser[]>([]);
   const [sessions, setSessions] = useState<LiveSession[]>([]);
   const [logs, setLogs] = useState<AppLog[]>([]);
@@ -214,10 +231,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const refreshAllAdminData = useCallback(async () => {
     setDataLoading(true);
     try {
-      const [ov, srvs, grps, usrs, sess, lgs, stg, anns, bans] = await Promise.all([
+      const [ov, srvs, grps, plns, usrs, sess, lgs, stg, anns, bans] = await Promise.all([
         apiRequest<SystemOverview>('/api/system/overview'),
         apiRequest<Server[]>('/api/servers'),
         apiRequest<NodeGroup[]>('/api/groups'),
+        apiRequest<SubscriptionPlan[]>('/api/plans'),
         apiRequest<VpnUser[]>('/api/users'),
         apiRequest<LiveSession[]>('/api/sessions'),
         apiRequest<AppLog[]>('/api/system/logs'),
@@ -228,6 +246,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setOverview(ov);
       setServers(srvs);
       setGroups(grps);
+      setPlans(plns);
       setUsers(usrs);
       setSessions(sess);
       setLogs(lgs);
@@ -473,6 +492,63 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     await refreshAllAdminData();
   }, [refreshAllAdminData]);
 
+  const createPlan = useCallback(async (payload: Record<string, unknown>) => {
+    const res = await apiRequest<SubscriptionPlan>('/api/plans', { method: 'POST', body: payload });
+    const nextPlans = await apiRequest<SubscriptionPlan[]>('/api/plans');
+    setPlans(nextPlans);
+    return res;
+  }, []);
+
+  const updatePlan = useCallback(async (id: number, payload: Record<string, unknown>) => {
+    const res = await apiRequest<SubscriptionPlan>(`/api/plans/${id}`, { method: 'PUT', body: payload });
+    const nextPlans = await apiRequest<SubscriptionPlan[]>('/api/plans');
+    setPlans(nextPlans);
+    return res;
+  }, []);
+
+  const deletePlan = useCallback(async (id: number) => {
+    await apiRequest(`/api/plans/${id}`, { method: 'DELETE' });
+    const nextPlans = await apiRequest<SubscriptionPlan[]>('/api/plans');
+    setPlans(nextPlans);
+  }, []);
+
+  const toggleMySub = useCallback(
+    async (enabled?: boolean) => {
+      const res = await apiRequest<{ subEnabled: boolean }>('/api/auth/client/toggle-sub', {
+        method: 'POST',
+        body: enabled === undefined ? {} : { enabled },
+      });
+      await refreshClientPortal();
+      return res.subEnabled;
+    },
+    [refreshClientPortal]
+  );
+
+  const rotateMySub = useCallback(async () => {
+    const res = await apiRequest<{ subToken: string }>('/api/auth/client/rotate-sub', {
+      method: 'POST',
+    });
+    await refreshClientPortal();
+    return res.subToken;
+  }, [refreshClientPortal]);
+
+  const rotateMyPassword = useCallback(
+    async (newPassword?: string) => {
+      const res = await apiRequest<{
+        tunnelPassword: string;
+        kickedSessions: number;
+        syncedNodes: number;
+        queuedNodes: number;
+      }>('/api/auth/client/rotate-password', {
+        method: 'POST',
+        body: newPassword ? { newPassword } : {},
+      });
+      await refreshClientPortal();
+      return res;
+    },
+    [refreshClientPortal]
+  );
+
   const refreshSessions = useCallback(async (forceRefresh = true) => {
     const list = forceRefresh
       ? await apiRequest<LiveSession[]>('/api/sessions/refresh', { method: 'POST' })
@@ -555,6 +631,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       overview,
       servers,
       groups,
+      plans,
       users,
       sessions,
       logs,
@@ -585,6 +662,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       createGroup,
       updateGroup,
       deleteGroup,
+      createPlan,
+      updatePlan,
+      deletePlan,
+      toggleMySub,
+      rotateMySub,
+      rotateMyPassword,
       refreshSessions,
       disconnectSession,
       clearLogs,
@@ -608,6 +691,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       overview,
       servers,
       groups,
+      plans,
       users,
       sessions,
       logs,
@@ -638,6 +722,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       createGroup,
       updateGroup,
       deleteGroup,
+      createPlan,
+      updatePlan,
+      deletePlan,
+      toggleMySub,
+      rotateMySub,
+      rotateMyPassword,
       refreshSessions,
       disconnectSession,
       clearLogs,

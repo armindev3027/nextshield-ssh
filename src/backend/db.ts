@@ -2,9 +2,37 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import fs from 'fs';
 import { getConfig } from './config';
-import { encryptSecret, generateEd25519SshKeyPair, tryDecryptSecret } from './crypto';
+import {
+  CONTROL_PLANE_KEY_COMMENT,
+  encryptSecret,
+  generateEd25519SshKeyPair,
+  tryDecryptSecret,
+} from './crypto';
+
+export const DEFAULT_BRANDING = {
+  panelName: 'NextShield SSH',
+  panelSubtitle: 'Ubuntu SSH Tunnel & Node Control Plane',
+  panelNameFa: 'نکست‌شیلد SSH',
+  panelSubtitleFa: 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
+  primaryColor: '#10b981',
+  defaultLanguage: 'fa' as 'en' | 'fa',
+};
 
 let dbInstance: DatabaseSync | null = null;
+
+/** Close and reset the cached SQLite connection (used in tests and clean shutdown). */
+export function closeDb(): void {
+  if (dbInstance) {
+    try {
+      dbInstance.close();
+    } catch {
+      // ignore close errors
+    }
+    dbInstance = null;
+  }
+  transactionDepth = 0;
+  logInsertCount = 0;
+}
 
 function tableHasColumn(db: DatabaseSync, table: string, column: string): boolean {
   try {
@@ -113,6 +141,26 @@ export function getDb(): DatabaseSync {
       status TEXT NOT NULL DEFAULT 'active',
       note TEXT DEFAULT '',
       sub_token TEXT UNIQUE NOT NULL,
+      sub_enabled INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS plans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      description TEXT DEFAULT '',
+      group_id INTEGER,
+      quota_bytes INTEGER NOT NULL DEFAULT 0,
+      expiry_mode TEXT NOT NULL DEFAULT 'fixed',
+      expiry_days INTEGER NOT NULL DEFAULT 30,
+      max_connections INTEGER NOT NULL DEFAULT 2,
+      enable_udpgw INTEGER NOT NULL DEFAULT 1,
+      price REAL NOT NULL DEFAULT 0,
+      currency TEXT NOT NULL DEFAULT 'IRT',
+      is_public INTEGER NOT NULL DEFAULT 1,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      sort_order INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL
     );
@@ -173,6 +221,11 @@ export function getDb(): DatabaseSync {
       ws_port INTEGER NOT NULL DEFAULT 80,
       stunnel_port INTEGER NOT NULL DEFAULT 444,
       udpgw_port INTEGER NOT NULL DEFAULT 7300,
+      enable_dropbear INTEGER NOT NULL DEFAULT 1,
+      enable_ws INTEGER NOT NULL DEFAULT 1,
+      enable_stunnel INTEGER NOT NULL DEFAULT 1,
+      enable_udpgw INTEGER NOT NULL DEFAULT 1,
+      panel_url TEXT NOT NULL DEFAULT '',
       expires_at TEXT NOT NULL,
       used_at TEXT,
       enrolled_server_id INTEGER,
@@ -209,8 +262,22 @@ export function getDb(): DatabaseSync {
     }
   }
 
-  if (!tableHasColumn(dbInstance, 'node_enrollments', 'enrolled_server_id')) {
-    dbInstance.exec('ALTER TABLE node_enrollments ADD COLUMN enrolled_server_id INTEGER');
+  const enrollmentColumnMigrations: Array<[string, string]> = [
+    ['enrolled_server_id', 'INTEGER'],
+    ['enable_dropbear', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enable_ws', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enable_stunnel', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enable_udpgw', 'INTEGER NOT NULL DEFAULT 1'],
+    ['panel_url', "TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [col, def] of enrollmentColumnMigrations) {
+    if (!tableHasColumn(dbInstance, 'node_enrollments', col)) {
+      dbInstance.exec(`ALTER TABLE node_enrollments ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  if (!tableHasColumn(dbInstance, 'users', 'sub_enabled')) {
+    dbInstance.exec('ALTER TABLE users ADD COLUMN sub_enabled INTEGER NOT NULL DEFAULT 1');
   }
 
   // High-throughput production indexes
@@ -218,6 +285,7 @@ export function getDb(): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id);
     CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
     CREATE INDEX IF NOT EXISTS idx_users_expires_at ON users(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_plans_sort ON plans(sort_order, id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_server_id ON sessions(server_id);
     CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
@@ -228,23 +296,28 @@ export function getDb(): DatabaseSync {
 
   // Seed default panel settings cleanly if absent
   const defaultSettings: Record<string, string> = {
-    panelName: 'NextShield SSH',
-    panelSubtitle: 'Ubuntu SSH Tunnel & Node Control Plane',
-    panelNameFa: 'نکسوس کانکت',
-    panelSubtitleFa: 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
-    primaryColor: '#10b981',
-    defaultLanguage: 'fa',
+    panelName: DEFAULT_BRANDING.panelName,
+    panelSubtitle: DEFAULT_BRANDING.panelSubtitle,
+    panelNameFa: DEFAULT_BRANDING.panelNameFa,
+    panelSubtitleFa: DEFAULT_BRANDING.panelSubtitleFa,
+    primaryColor: DEFAULT_BRANDING.primaryColor,
+    defaultLanguage: DEFAULT_BRANDING.defaultLanguage,
     securityAntiBruteforce: 'true',
     securityDisableRootPassword: 'false',
     securityEnforceNoLoginShell: 'true',
     defaultMaxConnections: '2',
     sshBanner: 'Authorized SSH tunnel connections only.',
+    renewalUrl: '',
   };
 
   const upsertSetting = dbInstance.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(defaultSettings)) {
     upsertSetting.run(k, v);
   }
+  // Upgrade untouched legacy Persian default brand name cleanly
+  dbInstance
+    .prepare("UPDATE settings SET value = ? WHERE key = 'panelNameFa' AND value = 'نکسوس کانکت'")
+    .run(DEFAULT_BRANDING.panelNameFa);
 
   // Seed clean primary local Ubuntu node & default pool on fresh DB (zero personal data or hardcoded passwords)
   if (getTableCount(dbInstance, 'servers') === 0) {
@@ -302,6 +375,26 @@ export function getDb(): DatabaseSync {
     dbInstance.prepare(
       'INSERT INTO logs (timestamp, level, source, message) VALUES (?, ?, ?, ?)'
     ).run(now, 'info', 'system', 'NextShield SSH database initialized with Primary Ubuntu Host.');
+  }
+
+  // Seed starter subscription plans once on fresh/upgraded DB when none exist yet
+  if (getTableCount(dbInstance, 'plans') === 0) {
+    const now = new Date().toISOString();
+    const firstGrp = dbInstance.prepare('SELECT id FROM groups ORDER BY id ASC LIMIT 1').get() as
+      | { id: number }
+      | undefined;
+    const defaultGroupId = firstGrp?.id ?? null;
+    const gb = 1024 * 1024 * 1024;
+    const insPlan = dbInstance.prepare(`
+      INSERT INTO plans (
+        name, description, group_id, quota_bytes, expiry_mode, expiry_days,
+        max_connections, enable_udpgw, price, currency, is_public, is_active, sort_order, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insPlan.run('تست ۲۴ ساعته · ۲ گیگ', 'حساب آزمایشی با شروع از اولین اتصال', defaultGroupId, 2 * gb, 'first_connect', 1, 1, 1, 0, 'IRT', 0, 1, 10, now);
+    insPlan.run('بسته ۱ ماهه · ۵۰ گیگ', 'مناسب استفاده روزمره (۲ دستگاه همزمان)', defaultGroupId, 50 * gb, 'fixed', 30, 2, 1, 0, 'IRT', 1, 1, 20, now);
+    insPlan.run('بسته ۳ ماهه · ۱۵۰ گیگ', 'به‌صرفه برای استفاده بلندمدت (۳ دستگاه)', defaultGroupId, 150 * gb, 'fixed', 90, 3, 1, 0, 'IRT', 1, 1, 30, now);
+    insPlan.run('VIP · کاملاً نامحدود', 'حجم نامحدود، بدون تاریخ انقضا و دستگاه نامحدود', defaultGroupId, 0, 'unlimited', 0, 0, 1, 0, 'IRT', 1, 1, 40, now);
   }
 
   return dbInstance;
@@ -380,6 +473,39 @@ export function getAllSettings(): Record<string, string> {
   return map;
 }
 
+export function getPublicBranding(raw?: Record<string, string>) {
+  const settings = raw ?? getAllSettings();
+  const rawFa = settings.panelNameFa;
+  return {
+    panelName: settings.panelName || DEFAULT_BRANDING.panelName,
+    panelSubtitle: settings.panelSubtitle || DEFAULT_BRANDING.panelSubtitle,
+    panelNameFa: !rawFa || rawFa === 'نکسوس کانکت' ? DEFAULT_BRANDING.panelNameFa : rawFa,
+    panelSubtitleFa: settings.panelSubtitleFa || DEFAULT_BRANDING.panelSubtitleFa,
+    primaryColor: settings.primaryColor || DEFAULT_BRANDING.primaryColor,
+    defaultLanguage: (settings.defaultLanguage === 'en' ? 'en' : 'fa') as 'en' | 'fa',
+  };
+}
+
+/**
+ * Shared validator for optional node group IDs across user and server endpoints.
+ */
+export function resolveValidGroupId(
+  rawGroupId: unknown
+): { ok: true; groupId: number | null } | { ok: false } {
+  if (rawGroupId === undefined || rawGroupId === null || rawGroupId === '') {
+    return { ok: true, groupId: null };
+  }
+  const num = Number(rawGroupId);
+  if (!Number.isInteger(num) || num <= 0) {
+    return { ok: false };
+  }
+  const exists = getDb().prepare('SELECT id FROM groups WHERE id = ?').get(num);
+  if (!exists) {
+    return { ok: false };
+  }
+  return { ok: true, groupId: num };
+}
+
 export function getOrCreateControlPlaneKey(): {
   publicKey: string;
   privateKey: string;
@@ -442,6 +568,6 @@ export function rotateControlPlaneKey(): {
   privateKey: string;
   fingerprint: string;
 } {
-  const generated = generateEd25519SshKeyPair('nexus-control-plane');
+  const generated = generateEd25519SshKeyPair(CONTROL_PLANE_KEY_COMMENT);
   return saveControlPlaneKey(generated);
 }

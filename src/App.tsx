@@ -20,6 +20,9 @@ const AdminServers = lazy(() =>
 const AdminGroups = lazy(() =>
   import('./pages/admin/Groups').then(m => ({ default: m.AdminGroups }))
 );
+const AdminPlans = lazy(() =>
+  import('./pages/admin/Plans').then(m => ({ default: m.AdminPlans }))
+);
 const AdminClients = lazy(() =>
   import('./pages/admin/Clients').then(m => ({ default: m.AdminClients }))
 );
@@ -90,6 +93,16 @@ export default function App() {
                     <ProtectedRoute role="admin">
                       <AdminLayout>
                         <AdminClients />
+                      </AdminLayout>
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/admin/plans"
+                  element={
+                    <ProtectedRoute role="admin">
+                      <AdminLayout>
+                        <AdminPlans />
                       </AdminLayout>
                     </ProtectedRoute>
                   }

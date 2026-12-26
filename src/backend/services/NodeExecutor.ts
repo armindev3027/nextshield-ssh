@@ -4,9 +4,10 @@ import { promisify } from 'util';
 import crypto from 'crypto';
 import os from 'os';
 import { getConfig } from '../config';
-import { tryDecryptSecret } from '../crypto';
+import { normalizeSshPrivateKey, tryDecryptSecret } from '../crypto';
 import { getDb, getOrCreateControlPlaneKey } from '../db';
 import {
+  isActionSupportedForProtocol,
   isValidIpAddress,
   isValidLinuxUsername,
   isValidPid,
@@ -233,7 +234,7 @@ class NodeExecutor {
 
       if (server.auth_type === 'managed_key') {
         const managed = getOrCreateControlPlaneKey();
-        connectOpts.privateKey = managed.privateKey;
+        connectOpts.privateKey = normalizeSshPrivateKey(managed.privateKey);
       } else {
         const dec = tryDecryptSecret(server.encrypted_secret);
         if (!dec.ok) {
@@ -243,7 +244,7 @@ class NodeExecutor {
           throw new Error(`Missing SSH credentials for server '${server.name}' (#${server.id})`);
         }
         if (server.auth_type === 'key') {
-          connectOpts.privateKey = dec.value;
+          connectOpts.privateKey = normalizeSshPrivateKey(dec.value);
         } else {
           connectOpts.password = dec.value;
         }
@@ -334,9 +335,9 @@ class NodeExecutor {
       };
 
       if (params.authType === 'managed_key') {
-        connectOpts.privateKey = getOrCreateControlPlaneKey().privateKey;
+        connectOpts.privateKey = normalizeSshPrivateKey(getOrCreateControlPlaneKey().privateKey);
       } else if (params.authType === 'key' && params.secret) {
-        connectOpts.privateKey = params.secret;
+        connectOpts.privateKey = normalizeSshPrivateKey(params.secret);
       } else if (params.secret) {
         connectOpts.password = params.secret;
       }
@@ -452,6 +453,12 @@ class NodeExecutor {
       stunnelPort: number;
       udpgwPort: number;
     };
+    protocols?: {
+      enableDropbear: boolean;
+      enableWs: boolean;
+      enableStunnel: boolean;
+      enableUdpGw: boolean;
+    };
   }): Promise<{
     ok: boolean;
     sandbox: boolean;
@@ -492,7 +499,7 @@ class NodeExecutor {
       };
 
       if (params.authType === 'key') {
-        connectOpts.privateKey = params.secret;
+        connectOpts.privateKey = normalizeSshPrivateKey(params.secret);
       } else {
         connectOpts.password = params.secret;
       }
@@ -500,6 +507,12 @@ class NodeExecutor {
       await ssh.connect(connectOpts as any);
 
       const pubKeyB64 = Buffer.from(params.controlPublicKey.trim(), 'utf8').toString('base64');
+      const protos = params.protocols ?? {
+        enableDropbear: true,
+        enableWs: true,
+        enableStunnel: true,
+        enableUdpGw: true,
+      };
       const bootstrapCmd = [
         'set -euo pipefail',
         'mkdir -p /root/.ssh && chmod 700 /root/.ssh && touch /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys',
@@ -509,7 +522,7 @@ class NodeExecutor {
         `trap 'rm -f "$TMP_SETUP"' EXIT`,
         `printf '%s' '${params.setupScriptB64}' | base64 -d > "$TMP_SETUP"`,
         `chmod +x "$TMP_SETUP"`,
-        `bash "$TMP_SETUP" --ssh-port ${Number(params.ports.sshPort)} --dropbear-port ${Number(params.ports.dropbearPort)} --ws-port ${Number(params.ports.wsPort)} --stunnel-port ${Number(params.ports.stunnelPort)} --udpgw-port ${Number(params.ports.udpgwPort)}`,
+        `bash "$TMP_SETUP" --ssh-port ${Number(params.ports.sshPort)} --dropbear-port ${Number(params.ports.dropbearPort)} --ws-port ${Number(params.ports.wsPort)} --stunnel-port ${Number(params.ports.stunnelPort)} --udpgw-port ${Number(params.ports.udpgwPort)} --enable-dropbear ${protos.enableDropbear ? 1 : 0} --enable-ws ${protos.enableWs ? 1 : 0} --enable-stunnel ${protos.enableStunnel ? 1 : 0} --enable-udpgw ${protos.enableUdpGw ? 1 : 0}`,
         `OS_INFO="$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"`,
         `printf 'NEXUS_OS=%s\\n' "$OS_INFO"`,
       ].join('\n');
@@ -662,7 +675,9 @@ class NodeExecutor {
 
     const user = params.username;
     const chpasswdPayloadB64 = Buffer.from(`${user}:${params.password}\n`, 'utf8').toString('base64');
-    const maxConn = Math.max(1, Math.min(100, Math.floor(params.maxConnections || 2)));
+    const maxConn = Number.isFinite(params.maxConnections)
+      ? Math.max(0, Math.min(100, Math.floor(params.maxConnections)))
+      : 2;
     const quotaBytes = Math.max(0, Math.floor(params.quotaBytes || 0));
 
     let expireFlag = '-1';
@@ -730,7 +745,7 @@ class NodeExecutor {
       if (res.ok) {
         syncedCount += chunk.length;
       } else {
-        failedCount += chunk.length;
+        failedCount = users.length - syncedCount;
         lastStderr = res.stderr || 'Batch sync command failed';
         break;
       }
@@ -766,9 +781,24 @@ class NodeExecutor {
     if (!isValidLinuxUsername(username)) {
       throw new Error('Invalid Linux username format');
     }
+    // Always apply usermod first; then atomically sync /etc/nexus-panel/limits/<user>.json (fault-tolerant on corrupt JSON)
+    const pyUpdateLock = [
+      `python3 -c 'import json,os,sys; p=sys.argv[1]; v=(sys.argv[2]=="1");`,
+      `d={"username":sys.argv[3]};`,
+      `try:`,
+      `  if os.path.isfile(p):`,
+      `    with open(p,"r",encoding="utf-8") as rf: d=json.load(rf)`,
+      `except Exception: pass;`,
+      `d["locked"]=v; tmp=p+".tmp";`,
+      `with open(tmp,"w",encoding="utf-8") as wf: json.dump(d,wf);`,
+      `os.replace(tmp,p)'`,
+      `/etc/nexus-panel/limits/${username}.json ${locked ? '1' : '0'} ${username}`,
+    ].join('\n');
+    const pyB64 = Buffer.from(pyUpdateLock, 'utf8').toString('base64');
+    const syncMeta = `mkdir -p /etc/nexus-panel/limits && (printf '%s' '${pyB64}' | base64 -d | bash || true)`;
     const cmd = locked
-      ? `if id -u ${username} >/dev/null 2>&1; then usermod -L ${username}; pkill -9 -u ${username} || true; fi`
-      : `if id -u ${username} >/dev/null 2>&1; then usermod -U ${username}; fi`;
+      ? `(if id -u ${username} >/dev/null 2>&1; then usermod -L ${username} && (pkill -9 -u ${username} || true); fi); RC=$?; ${syncMeta}; exit $RC`
+      : `(if id -u ${username} >/dev/null 2>&1; then usermod -U ${username}; fi); RC=$?; ${syncMeta}; exit $RC`;
     return this.run(server, cmd);
   }
 
@@ -899,7 +929,8 @@ class NodeExecutor {
   public async readLiveSessions(
     server: ServerRecord
   ): Promise<{ sessions: ParsedSession[]; sandbox: boolean; ok?: boolean; error?: string }> {
-    // Parse active sshd and dropbear user sessions while deduplicating OpenSSH privilege-separation children
+    // Parse active OpenSSH (sshd: / OpenSSH 9.8+ sshd-session:) user sessions while deduplicating priv-sep children;
+    // Dropbear sessions are correlated accurately via comm === 'dropbear' && ppid > 1 + auth logs below.
     const cmd = [
       `python3 -c '`,
       `import re, subprocess;`,
@@ -915,14 +946,13 @@ class NodeExecutor {
       `  if len(parts) < 4: continue;`,
       `  pid, ppid, usr, args = parts;`,
       `  if usr == "root": continue;`,
-      `  if args.startswith("sshd:") or "dropbear" in args:`,
+      `  if args.startswith(("sshd:", "sshd-session:")):`,
       `    if "[priv]" in args or "[net]" in args: continue;`,
-      `    proto = "dropbear" if "dropbear" in args else "openssh";`,
       `    peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or "Connected";`,
-      `    key = (usr, ppid, proto);`,
+      `    key = (usr, ppid, "openssh");`,
       `    if key in seen: continue;`,
       `    seen.add(key);`,
-      `    print(f"{pid}|{usr}|{peer}|{proto}");`,
+      `    print(f"{pid}|{usr}|{peer}|openssh");`,
       `'`,
     ].join(' ');
     const SEP_PS = '===NEXUS_DROPBEAR_PS===';
@@ -932,7 +962,7 @@ class NodeExecutor {
       `printf '\\n${SEP_PS}\\n'`,
       `ps -eo pid=,ppid=,comm= 2>/dev/null || true`,
       `printf '\\n${SEP_LOG}\\n'`,
-      `DB_LOG=$(journalctl -u dropbear -n 400 --no-pager 2>/dev/null || true); if ! printf '%s\\n' "$DB_LOG" | grep -qi "auth succeeded"; then tail -n 400 /var/log/auth.log 2>/dev/null || true; else printf '%s\\n' "$DB_LOG"; fi`,
+      `DB_LOG=$(journalctl -u dropbear -n 2000 --no-pager 2>/dev/null | grep -i "auth succeeded" | tail -n 400 || true); if [ -z "$DB_LOG" ]; then tail -n 2000 /var/log/auth.log 2>/dev/null | grep -i "dropbear.*auth succeeded" | tail -n 400 || true; else printf '%s\\n' "$DB_LOG"; fi`,
     ].join('; ');
 
     const res = await this.run(server, combinedCmd);
@@ -1038,20 +1068,55 @@ class NodeExecutor {
     action: ProtocolAction,
     port?: number
   ): Promise<ExecResult> {
+    if (!isActionSupportedForProtocol(protocol, action)) {
+      return {
+        ok: false,
+        sandbox: false,
+        stdout: '',
+        stderr: `Unsupported action '${action}' for protocol '${protocol}'.`,
+        code: 1,
+      };
+    }
     if (action === 'port' && !isValidPort(port)) {
       throw new Error('Invalid port number');
     }
 
     if (protocol === 'openssh') {
       if (action === 'port' && port) {
+        const sshdConfB64 = Buffer.from(
+          [
+            `Port ${port}`,
+            'AllowTcpForwarding yes',
+            'GatewayPorts no',
+            'TCPKeepAlive yes',
+            'ClientAliveInterval 60',
+            'ClientAliveCountMax 3',
+            'MaxAuthTries 3',
+            'LoginGraceTime 20',
+            'MaxStartups 100:30:500',
+            'MaxSessions 100',
+            '',
+            'Match Group nexus-vpn',
+            '    AllowTcpForwarding yes',
+            '    X11Forwarding no',
+            '    AllowAgentForwarding no',
+            '    PermitTTY no',
+            '',
+            'Match all',
+            '',
+          ].join('\n'),
+          'utf8'
+        ).toString('base64');
         const script = [
           `mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system/ssh.socket.d`,
-          `printf 'Port %d\\nAllowTcpForwarding yes\\nTCPKeepAlive yes\\nMaxStartups 100:30:500\\nMaxSessions 100\\n' ${port} > /etc/ssh/sshd_config.d/99-nexus.conf`,
-          `printf '[Socket]\\nListenStream=\\nListenStream=%d\\n' ${port} > /etc/systemd/system/ssh.socket.d/override.conf`,
+          `printf '%s' '${sshdConfB64}' | base64 -d > /etc/ssh/sshd_config.d/99-nexus.conf`,
+          `rm -f /etc/systemd/system/ssh.socket.d/override.conf`,
+          `printf '[Socket]\\nListenStream=\\nListenStream=%d\\n' ${port} > /etc/systemd/system/ssh.socket.d/99-nextshield.conf`,
           `sshd -t`,
           `if [ -f /etc/systemd/system/nexus-ws.service ]; then sed -i -E "s/--target (127\\.0\\.0\\.1:)?[0-9]+/--target ${port}/g" /etc/systemd/system/nexus-ws.service; fi`,
           `if [ -f /etc/stunnel/stunnel.conf ]; then sed -i 's/^connect = 127\\.0\\.0\\.1:.*/connect = 127.0.0.1:${port}/' /etc/stunnel/stunnel.conf; fi`,
-          `if [ -f /etc/fail2ban/jail.local ]; then sed -i 's/^port = .*/port = ${port}/' /etc/fail2ban/jail.local; fi`,
+          `if [ -f /etc/fail2ban/jail.d/99-nextshield.conf ]; then sed -i '/^\\[sshd\\]/,/^\\[/{s/^port = .*/port = ${port}/}' /etc/fail2ban/jail.d/99-nextshield.conf; fi`,
+          `if [ -f /etc/fail2ban/jail.local ]; then sed -i '/^\\[sshd\\]/,/^\\[/{s/^port = .*/port = ${port}/}' /etc/fail2ban/jail.local; fi`,
           `systemctl daemon-reload`,
           `(systemctl restart ssh.socket && systemctl restart ssh) || systemctl restart sshd`,
           `systemctl is-active nexus-ws >/dev/null 2>&1 && systemctl restart nexus-ws || true`,
@@ -1064,7 +1129,6 @@ class NodeExecutor {
       if (action === 'restart') {
         return this.run(server, `sshd -t && (systemctl restart ssh || systemctl restart sshd)`);
       }
-      return { ok: true, sandbox: getConfig().sandboxMode, stdout: 'OpenSSH verified', stderr: '', code: 0 };
     }
 
     if (protocol === 'dropbear') {
@@ -1085,25 +1149,30 @@ class NodeExecutor {
     if (protocol === 'udpgw') {
       if (action === 'port' && port) {
         const script = [
-          `cat <<'EOF' > /etc/systemd/system/badvpn.service`,
+          `SVC_USER="root"; if id -u nextshield-svc >/dev/null 2>&1; then SVC_USER="nextshield-svc"; fi`,
+          `cat <<EOF > /etc/systemd/system/badvpn.service`,
           `[Unit]`,
           `Description=BadVPN UDPGW Service`,
           `After=network.target`,
           `[Service]`,
           `ExecStart=/usr/local/bin/badvpn-udpgw --listen-addr 127.0.0.1:${port} --max-clients 1000 --max-connections-for-client 10`,
           `Restart=always`,
+          `LimitNOFILE=65535`,
+          `User=\${SVC_USER}`,
+          `NoNewPrivileges=true`,
+          `ProtectSystem=strict`,
+          `ProtectHome=true`,
+          `PrivateTmp=true`,
           `[Install]`,
           `WantedBy=multi-user.target`,
           `EOF`,
+          `if [ -f /usr/local/bin/nexus-firewall-restore.sh ]; then sed -i 's/^UDPGW_PORT=.*/UDPGW_PORT="${port}"/' /usr/local/bin/nexus-firewall-restore.sh && /usr/local/bin/nexus-firewall-restore.sh; fi`,
           `systemctl daemon-reload && systemctl enable badvpn && systemctl restart badvpn`,
         ].join('\n');
         return this.run(server, script);
       }
       if (action === 'start' || action === 'stop' || action === 'restart') {
         return this.run(server, `systemctl ${action} badvpn`);
-      }
-      if (action === 'uninstall') {
-        return this.run(server, `systemctl stop badvpn || true; systemctl disable badvpn || true; rm -f /etc/systemd/system/badvpn.service; systemctl daemon-reload`);
       }
     }
 
@@ -1135,7 +1204,13 @@ class NodeExecutor {
       }
     }
 
-    return { ok: true, sandbox: getConfig().sandboxMode, stdout: 'Completed', stderr: '', code: 0 };
+    return {
+      ok: false,
+      sandbox: false,
+      stdout: '',
+      stderr: `Unsupported action '${action}' for protocol '${protocol}'.`,
+      code: 1,
+    };
   }
 
   public async readServiceLogs(server: ServerRecord, service: ManagedProtocol | 'fail2ban' = 'openssh'): Promise<string[]> {
@@ -1163,11 +1238,23 @@ class NodeExecutor {
     return res.stdout ? res.stdout.split('\n').filter(Boolean) : [];
   }
 
+  public async banIp(server: ServerRecord, ip: string): Promise<ExecResult> {
+    if (!isValidIpAddress(ip)) {
+      throw new Error('Invalid IP address');
+    }
+    return this.run(server, `fail2ban-client set sshd banip ${ip.trim()}`);
+  }
+
   public async unbanIp(server: ServerRecord, ip: string): Promise<ExecResult> {
     if (!isValidIpAddress(ip)) {
       throw new Error('Invalid IP address');
     }
-    return this.run(server, `fail2ban-client set sshd unbanip ${ip} || true`);
+    const cleanIp = ip.trim();
+    const res = await this.run(server, `fail2ban-client unban ${cleanIp}`);
+    if (!res.ok && /not banned/i.test(`${res.stdout} ${res.stderr}`)) {
+      return { ...res, ok: true, code: 0 };
+    }
+    return res;
   }
 
   public async applySecurityPolicy(

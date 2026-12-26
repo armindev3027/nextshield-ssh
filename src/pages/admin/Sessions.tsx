@@ -3,6 +3,7 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
+import { Select } from '../../components/ui/Select';
 import { formatDateTime } from '../../lib/format';
 import { Power, RefreshCw } from 'lucide-react';
 
@@ -51,10 +52,12 @@ export function AdminSessions() {
         </div>
 
         <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5 w-full sm:w-auto shrink-0">
-          <select
+          <Select
+            aria-label={t('sessions.node')}
+            wrapperClassName="w-full sm:w-auto"
             value={selectedServer}
             onChange={e => setSelectedServer(e.target.value)}
-            className="h-9.5 sm:h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-800 dark:text-zinc-200"
+            className="h-9.5 sm:h-9 text-zinc-800 dark:text-zinc-200"
           >
             <option value="all">{t('common.all')}</option>
             {servers.map(s => (
@@ -62,7 +65,7 @@ export function AdminSessions() {
                 {s.name}
               </option>
             ))}
-          </select>
+          </Select>
 
           <button
             type="button"

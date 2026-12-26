@@ -20,14 +20,17 @@ ENV NODE_ENV=production
 ENV PORT=3000
 ENV HOST=0.0.0.0
 ENV NEXTSHIELD_DATA_DIR=/app/data
+ENV NEXTSHIELD_ENABLE_HOST_EXEC=false
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
 
+# Keep application bundle and node scripts root-owned (read-only to runtime user);
+# grant write access strictly to /app/data for SQLite and vault state.
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/scripts ./scripts
 
-RUN mkdir -p /app/data && chown -R node:node /app
+RUN mkdir -p /app/data && chown -R node:node /app/data && chmod 700 /app/data
 
 USER node
 

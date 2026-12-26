@@ -1,5 +1,6 @@
 import { addSystemLog, getDb } from '../db';
 import { ClusterSessionItem, evaluateClusterSessionLimits } from '../domain/rules';
+import { safeParseJsonArray, safeParseNumberArray } from '../validators';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
 import { executeUserSyncAcrossServers, processPendingSyncQueue } from './SyncQueue';
 
@@ -42,7 +43,10 @@ async function runHousekeepingTick(): Promise<void> {
     const maxConnByUser = new Map<string, number>();
     for (const u of allUsers) {
       userByName.set(u.username, u);
-      maxConnByUser.set(u.username, Number(u.max_connections || 2));
+      maxConnByUser.set(
+        u.username,
+        u.max_connections === null || u.max_connections === undefined ? 2 : Number(u.max_connections)
+      );
     }
 
     const activePollServers = servers.filter(srv => {
@@ -161,7 +165,7 @@ async function runHousekeepingTick(): Promise<void> {
       if (!groupId) return [];
       const grp = groups.find(g => g.id === groupId);
       if (!grp) return [];
-      const ids: number[] = JSON.parse(grp.server_ids || '[]');
+      const ids = safeParseNumberArray(grp.server_ids);
       return ids.map(id => serverMap.get(id)).filter((s): s is ServerRecord => Boolean(s));
     };
 
@@ -228,7 +232,7 @@ async function runHousekeepingTick(): Promise<void> {
         return;
       }
 
-      const history = JSON.parse((srv as any).stats_history || '[]') as any[];
+      const history = safeParseJsonArray<any>((srv as any).stats_history);
       history.push({
         time: label,
         cpu: metrics.cpuUsage,

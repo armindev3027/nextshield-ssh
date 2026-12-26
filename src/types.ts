@@ -19,6 +19,7 @@ export interface AppSettings {
   securityEnforceNoLoginShell?: boolean;
   defaultMaxConnections?: number;
   sshBanner?: string;
+  renewalUrl?: string;
 }
 
 export interface AuthStatusResponse {
@@ -136,6 +137,28 @@ export type BulkUserActionType =
   | 'change_group'
   | 'delete';
 
+export type ExpiryMode = 'fixed' | 'first_connect' | 'unlimited';
+
+export type PlanCurrency = 'IRT' | 'USD' | 'EUR' | 'USDT';
+
+export interface SubscriptionPlan {
+  id: number;
+  name: string;
+  description: string;
+  groupId: number | null;
+  quotaBytes: number;
+  expiryMode: ExpiryMode;
+  expiryDays: number;
+  maxConnections: number;
+  enableUdpGw: boolean;
+  price: number;
+  currency: PlanCurrency;
+  isPublic: boolean;
+  isActive: boolean;
+  sortOrder: number;
+  createdAt?: string;
+}
+
 export interface VpnUser {
   id: number;
   username: string;
@@ -146,7 +169,7 @@ export interface VpnUser {
   groupName?: string | null;
   quotaBytes: number;
   usedBytes: number;
-  expiryMode: 'fixed' | 'first_connect';
+  expiryMode: ExpiryMode;
   expiryDays: number;
   expiresAt: string | null;
   firstConnectedAt: string | null;
@@ -156,6 +179,7 @@ export interface VpnUser {
   status: UserStatus;
   note: string;
   subToken: string;
+  subEnabled?: boolean;
   activeSessions?: number;
   createdAt?: string;
 }
@@ -216,11 +240,32 @@ export interface SystemOverview {
   nearQuota: Array<{ id: number; username: string; name: string; usedBytes: number; quotaBytes: number }>;
 }
 
+export interface ClientPortalServer {
+  id: number;
+  name: string;
+  ip: string;
+  location: string;
+  sshPort: number;
+  dropbearPort: number;
+  wsPort: number;
+  stunnelPort: number;
+  udpgwPort: number;
+  enableDropbear: boolean;
+  enableWs: boolean;
+  enableStunnel: boolean;
+  enableUdpGw: boolean;
+  customConfig: string;
+  status: 'online' | 'offline';
+  latencyMs?: number;
+}
+
 export interface ClientPortalPayload {
   role: 'client';
   user: VpnUser;
-  servers: Server[];
+  servers: ClientPortalServer[];
   announcements: Announcement[];
+  availablePlans?: SubscriptionPlan[];
+  renewalUrl?: string;
 }
 
 export interface PublicSubscriptionNode {
@@ -235,6 +280,7 @@ export interface PublicSubscriptionNode {
   wsPort: number | null;
   stunnelPort: number | null;
   udpgwPort: number | null;
+  customConfig?: string;
   sshUri: string | null;
 }
 
@@ -252,7 +298,7 @@ export interface PublicSubscriptionPayload {
   tunnelPassword: string | null;
   quotaBytes: number;
   usedBytes: number;
-  expiryMode: 'fixed' | 'first_connect';
+  expiryMode: ExpiryMode;
   expiryDays: number;
   expiresAt: string | null;
   firstConnectedAt: string | null;

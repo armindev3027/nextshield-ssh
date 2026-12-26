@@ -4,11 +4,13 @@ import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
 import { Modal } from '../../components/ui/Modal';
+import { Select } from '../../components/ui/Select';
 import { apiRequest } from '../../lib/api';
 import { copyToClipboard } from '../../lib/clipboard';
 import { formatDateTime } from '../../lib/format';
 import { ControlPlaneKeyInfo, KeyRotationResult } from '../../types';
 import {
+  AlertTriangle,
   Save,
   Shield,
   Megaphone,
@@ -64,6 +66,7 @@ export function AdminSettings() {
   const [defaultLanguage, setDefaultLanguage] = useState<'en' | 'fa'>(settings.defaultLanguage || 'fa');
   const [defaultMaxConnections, setDefaultMaxConnections] = useState<number>(settings.defaultMaxConnections || 2);
   const [sshBanner, setSshBanner] = useState(settings.sshBanner || '');
+  const [renewalUrl, setRenewalUrl] = useState(settings.renewalUrl || '');
 
   const [antiBrute, setAntiBrute] = useState(settings.securityAntiBruteforce !== false);
   const [disableRootPass, setDisableRootPass] = useState(Boolean(settings.securityDisableRootPassword));
@@ -106,6 +109,7 @@ export function AdminSettings() {
     setDefaultLanguage(settings.defaultLanguage || 'fa');
     setDefaultMaxConnections(settings.defaultMaxConnections || 2);
     setSshBanner(settings.sshBanner || '');
+    setRenewalUrl(settings.renewalUrl || '');
     setAntiBrute(settings.securityAntiBruteforce !== false);
     setDisableRootPass(Boolean(settings.securityDisableRootPassword));
   }, [settings]);
@@ -129,6 +133,7 @@ export function AdminSettings() {
         defaultLanguage,
         defaultMaxConnections: Math.max(1, Math.min(50, Math.floor(Number(defaultMaxConnections) || 2))),
         sshBanner,
+        renewalUrl: renewalUrl.trim(),
       });
       notify(lang === 'fa' ? 'تنظیمات عمومی ذخیره شد.' : 'General settings saved.');
     } catch (err: any) {
@@ -418,7 +423,7 @@ export function AdminSettings() {
                       aria-label={c.name}
                       aria-pressed={primaryColor === c.value}
                       onClick={() => setPrimaryColor(c.value)}
-                      className={`w-7 h-7 rounded-full ${c.cls} transition-transform ${
+                      className={`w-8 h-8 rounded-full ${c.cls} transition-transform ${
                         primaryColor === c.value ? 'ring-2 ring-offset-2 ring-zinc-500 dark:ring-offset-zinc-950 scale-110' : ''
                       }`}
                       title={c.name}
@@ -427,16 +432,17 @@ export function AdminSettings() {
                 </div>
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="settings-default-lang" className="text-xs font-medium text-zinc-700 dark:text-zinc-300">{t('settings.defaultLang')}</label>
-                <select
+                <label htmlFor="settings-default-lang" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">{t('settings.defaultLang')}</label>
+                <Select
                   id="settings-default-lang"
+                  wrapperClassName="w-full"
+                  className="h-10 bg-white dark:bg-zinc-950"
                   value={defaultLanguage}
                   onChange={e => setDefaultLanguage(e.target.value as 'en' | 'fa')}
-                  className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 >
                   <option value="fa">فارسی (Persian)</option>
                   <option value="en">English</option>
-                </select>
+                </Select>
               </div>
             </div>
 
@@ -467,6 +473,28 @@ export function AdminSettings() {
                   className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
                 />
               </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor="settings-renewal-url" className="text-xs font-medium text-zinc-700 dark:text-zinc-300 block">
+                {lang === 'fa'
+                  ? 'لینک پشتیبانی / تمدید و خرید بسته (اختیاری)'
+                  : 'Support / Plan Renewal & Checkout Link (Optional)'}
+              </label>
+              <input
+                id="settings-renewal-url"
+                type="text"
+                dir="ltr"
+                value={renewalUrl}
+                onChange={e => setRenewalUrl(e.target.value)}
+                placeholder="https://t.me/your_support  or  @your_support"
+                className="w-full h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm font-mono"
+              />
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                {lang === 'fa'
+                  ? 'در داشبورد کاربران دکمه «درخواست تمدید / خرید» روی بسته‌های عمومی به این لینک (تلگرام، واتساپ یا درگاه پرداخت) متصل می‌شود.'
+                  : 'Shown on the client portal renewal catalog when users request a plan renewal or upgrade.'}
+              </p>
             </div>
 
             <div className="pt-2">
@@ -507,22 +535,42 @@ export function AdminSettings() {
                 />
               </label>
 
-              <label className="py-3.5 flex items-start justify-between gap-4 cursor-pointer">
-                <div>
-                  <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{t('security.disableRootPass')}</p>
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">{t('security.disableRootPassDesc')}</p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={disableRootPass}
-                  onChange={e => setDisableRootPass(e.target.checked)}
-                  className="w-4 h-4 mt-1 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600"
-                />
-              </label>
+              <div className="py-3.5 space-y-2.5">
+                <label className="flex items-start justify-between gap-4 cursor-pointer">
+                  <div>
+                    <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{t('security.disableRootPass')}</p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">{t('security.disableRootPassDesc')}</p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={disableRootPass}
+                    onChange={e => setDisableRootPass(e.target.checked)}
+                    className="w-4 h-4 mt-1 rounded border-zinc-300 dark:border-zinc-700 text-emerald-600"
+                  />
+                </label>
+                {disableRootPass && servers.some(s => s.mode === 'remote' && s.authType === 'password') && (
+                  <div className="flex items-start gap-2 p-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>
+                      {lang === 'fa'
+                        ? 'هشدار: یک یا چند نود ریموت شما هنوز با «رمز عبور SSH» متصل هستند. اعمال این سیاست باعث قفل شدن دسترسی پنل به آن نودها می‌شود؛ ابتدا آن‌ها را به «کلید مدیریت‌شده Ed25519» تبدیل کنید.'
+                        : 'Warning: One or more remote nodes still authenticate via SSH password. Applying this policy will lock the panel out of those nodes; switch them to Managed Ed25519 Key first.'}
+                    </span>
+                  </div>
+                )}
+              </div>
 
               <div className="py-3.5 flex items-start justify-between gap-4">
                 <div>
-                  <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">{t('security.noLogin')}</p>
+                  <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100 flex flex-wrap items-center gap-1.5">
+                    <span>{lang === 'fa' ? 'اجبار پوسته محدود' : 'Enforce Restricted Shell'}</span>
+                    <code
+                      dir="ltr"
+                      className="inline-block font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300"
+                    >
+                      /usr/sbin/nologin
+                    </code>
+                  </p>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">{t('security.noLoginDesc')}</p>
                 </div>
                 <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400 shrink-0">
@@ -566,7 +614,7 @@ export function AdminSettings() {
               dir="ltr"
               className="flex items-center gap-2 p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
             >
-              <code className="text-xs font-mono text-zinc-700 dark:text-zinc-300 flex-1 break-all select-all">
+              <code className="text-xs font-mono text-zinc-700 dark:text-zinc-300 flex-1 [overflow-wrap:anywhere] select-all">
                 {controlKey?.publicKey ||
                   (lang === 'fa' ? 'در حال بارگذاری کلید عمومی Ed25519...' : 'Loading Ed25519 public key...')}
               </code>
@@ -588,8 +636,8 @@ export function AdminSettings() {
                 <div className="flex flex-wrap items-center gap-2.5">
                   <span className="text-xs text-amber-600 dark:text-amber-400">
                     {lang === 'fa'
-                      ? 'چرخش کلید باعث نیاز به بروزرسانی کلید عمومی روی نودهای قبلی می‌شود. مطمئنید؟'
-                      : 'Rotating invalidates the previous key on existing remote nodes. Proceed?'}
+                      ? 'کلید جدید به‌صورت دوفازه ابتدا روی نودهای در دسترس نصب و سپس کلید قبلی حذف می‌شود (نودهای آفلاین پس از آنلاین شدن نیاز به همگام‌سازی دستی کلید خواهند داشت). ادامه می‌دهید؟'
+                      : 'Two-phase rotation installs the new key on reachable managed nodes before removing the old key (offline nodes will need manual key sync). Proceed?'}
                   </span>
                   <button
                     type="button"
@@ -627,17 +675,19 @@ export function AdminSettings() {
                 {t('security.bannedTitle')}
               </h3>
               <form onSubmit={handleBlockIp} className="grid grid-cols-1 sm:flex sm:items-center gap-2 w-full sm:w-auto">
-                <select
+                <Select
+                  aria-label={t('sessions.node')}
                   value={blockTargetServer}
                   onChange={e => setBlockTargetServer(e.target.value)}
-                  className="h-9 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 text-xs"
+                  className="h-9 bg-white dark:bg-zinc-950 text-xs"
                 >
                   {servers.map(s => (
                     <option key={s.id} value={s.id}>{s.name}</option>
                   ))}
-                </select>
+                </Select>
                 <input
                   type="text"
+                  aria-label="IP address"
                   dir="ltr"
                   value={blockIpInput}
                   onChange={e => setBlockIpInput(e.target.value)}
@@ -718,26 +768,32 @@ export function AdminSettings() {
                 <input
                   required
                   type="text"
+                  dir="auto"
+                  aria-label={lang === 'fa' ? 'عنوان اعلان' : 'Announcement title'}
                   value={annTitle}
                   onChange={e => setAnnTitle(e.target.value)}
                   placeholder={lang === 'fa' ? 'عنوان اعلان' : 'Announcement title'}
                   className="h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 />
-                <select
+                <Select
+                  aria-label={t('clients.group')}
+                  wrapperClassName="w-full"
+                  className="h-10 bg-white dark:bg-zinc-950"
                   value={annGroup}
                   onChange={e => setAnnGroup(e.target.value)}
-                  className="h-10 bg-white dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm"
                 >
                   <option value="all">{t('common.all')}</option>
                   {groups.map(g => (
                     <option key={g.id} value={String(g.id)}>{g.name}</option>
                   ))}
-                </select>
+                </Select>
               </div>
 
               <textarea
                 required
                 rows={3}
+                dir="auto"
+                aria-label={lang === 'fa' ? 'متن پیام' : 'Announcement message'}
                 value={annMessage}
                 onChange={e => setAnnMessage(e.target.value)}
                 placeholder={lang === 'fa' ? 'متن پیام برای نمایش در پورتال کاربران...' : 'Message shown in client portal...'}

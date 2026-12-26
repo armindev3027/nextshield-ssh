@@ -4,6 +4,7 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Card } from '../../components/ui/Card';
+import { Select } from '../../components/ui/Select';
 import {
   LineChart,
   Line,
@@ -52,10 +53,11 @@ export function AdminMonitoring() {
           <p className="text-sm text-zinc-500 dark:text-zinc-400 mt-1">{t('monitoring.subtitle')}</p>
         </div>
 
-        <select
+        <Select
+          aria-label={t('sessions.node')}
           value={selectedServer}
           onChange={e => setSelectedServer(e.target.value)}
-          className="h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg px-3 text-sm text-zinc-800 dark:text-zinc-200"
+          className="h-9 text-zinc-800 dark:text-zinc-200"
         >
           <option value="all">{t('common.all')}</option>
           {servers.map(s => (
@@ -63,7 +65,7 @@ export function AdminMonitoring() {
               {s.name} ({s.ip})
             </option>
           ))}
-        </select>
+        </Select>
       </div>
 
       {servers.length === 0 ? (

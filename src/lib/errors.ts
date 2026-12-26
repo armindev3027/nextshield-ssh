@@ -48,12 +48,77 @@ const EXACT_ERROR_MAP: Array<{ match: RegExp; fa: string; en: string }> = [
     en: 'Password must be 6–64 visible characters.',
   },
   {
+    match: /account is disabled/i,
+    fa: 'حساب کاربری شما غیرفعال یا مسدود شده است.',
+    en: 'This account is disabled.',
+  },
+  {
+    match: /cross-origin request rejected/i,
+    fa: 'درخواست به دلیل مغایرت امنیتی مبدا (CSRF) رد شد. صفحه را بازآوری کنید.',
+    en: 'Cross-origin request rejected. Refresh the page and try again.',
+  },
+  {
     match: /could not initialize admin account/i,
     fa: 'ساخت حساب مدیر ناموفق بود. لطفاً دوباره تلاش کنید.',
     en: 'Could not initialize administrator account.',
   },
 
   // Users
+  {
+    match: /quota must be a non-negative number/i,
+    fa: 'حجم مجاز باید عددی غیرمنفی باشد (۰ به معنی نامحدود).',
+    en: 'Quota must be a non-negative number (0 for unlimited).',
+  },
+  {
+    match: /max connections must be an integer between 0/i,
+    fa: 'حداکثر اتصال همزمان باید عددی صحیح بین ۰ (نامحدود) تا ۱۰۰ باشد.',
+    en: 'Max connections must be an integer between 0 (unlimited) and 100.',
+  },
+  {
+    match: /selected node group does not exist/i,
+    fa: 'گروه سرور انتخاب‌شده وجود ندارد.',
+    en: 'Selected node pool does not exist.',
+  },
+  {
+    match: /select at least one user/i,
+    fa: 'حداقل یک کاربر را انتخاب کنید.',
+    en: 'Select at least one user.',
+  },
+  {
+    match: /unsupported bulk action/i,
+    fa: 'عملیات دسته‌ای انتخاب‌شده پشتیبانی نمی‌شود.',
+    en: 'Unsupported bulk action.',
+  },
+  {
+    match: /no matching users found/i,
+    fa: 'هیچ کاربر منطبقی یافت نشد.',
+    en: 'No matching users found.',
+  },
+  {
+    match: /reserved by an administrator account/i,
+    fa: 'این نام کاربری متعلق به حساب مدیر است؛ نام کاربری دیگری انتخاب کنید.',
+    en: 'This username is reserved by an administrator account. Choose a different username.',
+  },
+  {
+    match: /plan name is required/i,
+    fa: 'وارد کردن نام بسته الزامی است.',
+    en: 'Plan name is required.',
+  },
+  {
+    match: /plan not found|invalid plan id/i,
+    fa: 'بسته مورد نظر یافت نشد.',
+    en: 'Subscription plan not found.',
+  },
+  {
+    match: /plan price must be a non-negative/i,
+    fa: 'قیمت بسته باید عددی غیرمنفی باشد.',
+    en: 'Plan price must be a non-negative number.',
+  },
+  {
+    match: /renewal \/ support link must be a valid/i,
+    fa: 'لینک پشتیبانی یا تمدید باید با https://، http://، tg:// یا @username معتبر باشد.',
+    en: 'Renewal / support link must be a valid https://, http://, tg:// URL or @username.',
+  },
   {
     match: /username already exists/i,
     fa: 'این نام کاربری قبلاً ثبت شده است. نام دیگری انتخاب کنید.',
@@ -92,7 +157,17 @@ const EXACT_ERROR_MAP: Array<{ match: RegExp; fa: string; en: string }> = [
 
   // Servers, Nodes & Enrollment
   {
-    match: /valid node name and ip|valid ip or hostname|valid node ip/i,
+    match: /loopback, link-local, and metadata hosts are not allowed/i,
+    fa: 'استفاده از آدرس‌های محلی (localhost / 127.0.0.1 / metadata) برای نود ریموت مجاز نیست.',
+    en: 'Loopback, link-local, and metadata hosts are not allowed for remote nodes.',
+  },
+  {
+    match: /temporary root password or ssh private key is required|ssh password or private key is required/i,
+    fa: 'وارد کردن رمز عبور یا کلید خصوصی SSH برای این روش احراز هویت الزامی است.',
+    en: 'SSH password or private key is required for this authentication mode.',
+  },
+  {
+    match: /valid node name and ip|valid ip or hostname|valid node ip|valid public or private non-loopback|valid non-loopback node ip|invalid ip or hostname/i,
     fa: 'لطفاً نام نود و آدرس IP یا دامنه معتبر وارد کنید.',
     en: 'Please enter a valid node name and IP or hostname.',
   },
@@ -112,9 +187,14 @@ const EXACT_ERROR_MAP: Array<{ match: RegExp; fa: string; en: string }> = [
     en: 'Invalid SSH host fingerprint format.',
   },
   {
-    match: /invalid panel url/i,
+    match: /invalid panel url|panel url must use http or https/i,
     fa: 'آدرس عمومی پنل معتبر نیست (باید با http یا https شروع شود).',
     en: 'Invalid panel URL (must start with http:// or https://).',
+  },
+  {
+    match: /enrollment source ip does not match/i,
+    fa: 'آی‌پی مبدا نود با آی‌پی گزارش‌شده مطابقت ندارد.',
+    en: 'Enrollment source IP does not match reported node IP.',
   },
   {
     match: /enrollment token expired|invalid enrollment token/i,
@@ -127,9 +207,14 @@ const EXACT_ERROR_MAP: Array<{ match: RegExp; fa: string; en: string }> = [
     en: 'Server not found.',
   },
   {
-    match: /invalid protocol or action/i,
-    fa: 'پروتکل یا عملیات انتخاب‌شده نامعتبر است.',
-    en: 'Invalid protocol or action.',
+    match: /invalid protocol or action|unsupported action .* for protocol/i,
+    fa: 'پروتکل یا عملیات انتخاب‌شده پشتیبانی نمی‌شود.',
+    en: 'Unsupported protocol or action.',
+  },
+  {
+    match: /local host execution disabled/i,
+    fa: 'اجرای مستقیم روی هاست محلی غیرفعال است (این حالت در Docker یا سیستم غیراوبونتو در دسترس نیست).',
+    en: 'Local host execution is disabled (requires an Ubuntu root host).',
   },
   {
     match: /protocol command failed/i,
@@ -154,6 +239,11 @@ const EXACT_ERROR_MAP: Array<{ match: RegExp; fa: string; en: string }> = [
     en: 'Node pool not found.',
   },
   {
+    match: /one or more referenced servers do not exist|serverids must be an array|all serverids must be positive/i,
+    fa: 'فهرست سرورهای انتخاب‌شده برای گروه معتبر نیست.',
+    en: 'One or more selected servers are invalid or do not exist.',
+  },
+  {
     match: /session not found|invalid session pid/i,
     fa: 'نشست فعال مورد نظر یافت نشد.',
     en: 'Active session not found.',
@@ -174,9 +264,19 @@ const EXACT_ERROR_MAP: Array<{ match: RegExp; fa: string; en: string }> = [
     en: 'Ban record not found.',
   },
   {
-    match: /invalid backup file|incompatible schema/i,
-    fa: 'فایل بکاپ نامعتبر است یا ساختار آن پشتیبانی نمی‌شود.',
-    en: 'Invalid or unsupported backup file.',
+    match: /failed to apply ip ban/i,
+    fa: 'اعمال مسدودیت IP روی سرور مقصد (Fail2Ban) ناموفق بود.',
+    en: 'Failed to apply IP ban on target node.',
+  },
+  {
+    match: /failed to unban ip/i,
+    fa: 'رفع مسدودیت IP روی سرور مقصد ناموفق بود.',
+    en: 'Failed to unban IP on target node.',
+  },
+  {
+    match: /invalid backup file|incompatible schema|invalid server entry in backup|invalid user entry in backup|invalid group entry in backup|invalid services_status|invalid server_ids|backup contains invalid|invalid .* in backup/i,
+    fa: 'فایل بکاپ نامعتبر یا آسیب‌دیده است و ساختار آن پشتیبانی نمی‌شود.',
+    en: 'Invalid or corrupted backup file payload.',
   },
   {
     match: /failed to restore backup/i,

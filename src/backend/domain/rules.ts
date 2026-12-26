@@ -22,6 +22,29 @@ export function computeEffectiveUserStatus(
   return 'active';
 }
 
+/**
+ * Returns true whenever a user account must be locked on Linux nodes
+ * (explicitly disabled, expired, or quota_exceeded).
+ */
+export function shouldUserBeLocked(
+  row: UserStatusInput,
+  nowMs: number = Date.now()
+): boolean {
+  return computeEffectiveUserStatus(row, nowMs) !== 'active';
+}
+
+/**
+ * Reconcile the persisted DB `status` column with actual quota & expiry state.
+ * Preserves explicit admin 'disabled' status; otherwise derives 'quota_exceeded',
+ * 'expired', or 'active' so DB status never drifts after quota/expiry edits.
+ */
+export function reconcileStoredUserStatus(
+  row: UserStatusInput,
+  nowMs: number = Date.now()
+): EffectiveUserStatus {
+  return computeEffectiveUserStatus(row, nowMs);
+}
+
 export interface ClusterSessionItem {
   serverId: number;
   serverName: string;
@@ -46,7 +69,7 @@ export function evaluateClusterSessionLimits(
 
   for (const s of sessions) {
     const limit = maxConnectionsByUser.get(s.username);
-    if (limit === undefined) {
+    if (limit === undefined || limit <= 0) {
       kept.push(s);
       continue;
     }
@@ -96,7 +119,9 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
     }
 
     const user = u.username;
-    const maxConn = Math.max(1, Math.min(100, Math.floor(u.maxConnections || 2)));
+    const maxConn = Number.isFinite(u.maxConnections)
+      ? Math.max(0, Math.min(100, Math.floor(u.maxConnections)))
+      : 2;
     const quotaBytes = Math.max(0, Math.floor(u.quotaBytes || 0));
 
     let expireFlag = '-1';
@@ -178,12 +203,29 @@ export function computeNetworkMbps(
   return { networkInMbps: inMbps, networkOutMbps: outMbps };
 }
 
-function formatUriHost(ip: string): string {
+export function formatUriHost(ip: string): string {
   const trimmed = ip.trim();
   if (trimmed.includes(':') && !(trimmed.startsWith('[') && trimmed.endsWith(']'))) {
     return `[${trimmed}]`;
   }
   return trimmed;
+}
+
+/**
+ * Build a single RFC-compliant ssh:// URI (bracketing IPv6 hosts).
+ * Returns null if credentials or host are missing/empty.
+ */
+export function buildSshUri(
+  username: string,
+  password: string,
+  ip: string,
+  sshPort: number,
+  name: string
+): string | null {
+  const cleanUser = username.trim();
+  const cleanHost = ip.trim();
+  if (!cleanUser || !password || !cleanHost) return null;
+  return `ssh://${encodeURIComponent(cleanUser)}:${encodeURIComponent(password)}@${formatUriHost(cleanHost)}:${sshPort}#${encodeURIComponent(name)}`;
 }
 
 /**
@@ -194,10 +236,9 @@ export function buildBase64SubscriptionFeed(
   password: string,
   nodes: Array<{ name: string; ip: string; sshPort: number }>
 ): string {
-  const lines = nodes.map(
-    n =>
-      `ssh://${encodeURIComponent(username)}:${encodeURIComponent(password)}@${formatUriHost(n.ip)}:${n.sshPort}#${encodeURIComponent(n.name)}`
-  );
+  const lines = nodes
+    .map(n => buildSshUri(username, password, n.ip, n.sshPort, n.name))
+    .filter((uri): uri is string => uri !== null);
   return Buffer.from(lines.join('\n'), 'utf8').toString('base64');
 }
 

@@ -3,8 +3,16 @@ import fs from 'fs';
 import net from 'net';
 import path from 'path';
 import { getConfig } from '../config';
-import { addSystemLog, getDb, getOrCreateControlPlaneKey, runInTransaction, saveControlPlaneKey } from '../db';
 import {
+  addSystemLog,
+  getDb,
+  getOrCreateControlPlaneKey,
+  resolveValidGroupId,
+  runInTransaction,
+  saveControlPlaneKey,
+} from '../db';
+import {
+  CONTROL_PLANE_KEY_COMMENT,
   encryptSecret,
   generateEd25519SshKeyPair,
   generateSecureToken,
@@ -12,19 +20,25 @@ import {
   tryDecryptSecret,
 } from '../crypto';
 import {
+  isActionSupportedForProtocol,
   isDisallowedRemoteHost,
   isPrivateOrLoopbackIp,
+  isValidFingerprint,
   isValidHost,
   isValidPort,
   isValidProtocol,
   isValidProtocolAction,
+  safeParseJsonArray,
+  safeParseJsonObject,
+  safeParseNumberArray,
   sanitizeText,
 } from '../validators';
 import { createRateLimiter, requireAdmin } from '../middleware/auth';
-import { BatchSyncUserSpec } from '../domain/rules';
+import { BatchSyncUserSpec, shouldUserBeLocked } from '../domain/rules';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from '../services/NodeExecutor';
 import {
   enqueuePoolUsersForNewServer,
+  executeBatchUserSyncAcrossServers,
   processPendingSyncQueue,
 } from '../services/SyncQueue';
 
@@ -40,9 +54,20 @@ function isValidEnrollToken(token: unknown): token is string {
   return typeof token === 'string' && /^[a-f0-9]{48,128}$/.test(token);
 }
 
-function isValidFingerprint(fp: unknown): boolean {
-  if (!fp) return true;
-  return typeof fp === 'string' && /^SHA256:[A-Za-z0-9+/=-]{20,80}$/.test(fp.trim());
+function buildInitialServicesStatus(flags: {
+  enableDropbear: boolean;
+  enableWs: boolean;
+  enableStunnel: boolean;
+  enableUdpGw: boolean;
+}): string {
+  return JSON.stringify({
+    openssh: 'active',
+    dropbear: flags.enableDropbear ? 'active' : 'inactive',
+    ws: flags.enableWs ? 'active' : 'inactive',
+    stunnel: flags.enableStunnel ? 'active' : 'inactive',
+    udpgw: flags.enableUdpGw ? 'active' : 'inactive',
+    fail2ban: 'active',
+  });
 }
 
 function resolvePublicOrigin(req: Request): string {
@@ -122,8 +147,8 @@ function serializeServer(row: any, pendingSyncCount = 0) {
     uptime: row.uptime || '',
     networkIn: Number(row.network_in || 0),
     networkOut: Number(row.network_out || 0),
-    statsHistory: JSON.parse(row.stats_history || '[]'),
-    servicesStatus: JSON.parse(row.services_status || '{}'),
+    statsHistory: safeParseJsonArray(row.stats_history),
+    servicesStatus: safeParseJsonObject(row.services_status),
     lastCheckedAt: row.last_checked_at,
     createdAt: row.created_at,
   };
@@ -155,7 +180,7 @@ router.post('/control-key/rotate', requireAdmin, async (_req, res) => {
   try {
     const db = getDb();
     const oldKey = getOrCreateControlPlaneKey();
-    const generated = generateEd25519SshKeyPair('nexus-control-plane');
+    const generated = generateEd25519SshKeyPair(CONTROL_PLANE_KEY_COMMENT);
     const managedNodes = db
       .prepare("SELECT * FROM servers WHERE mode = 'remote' AND auth_type = 'managed_key'")
       .all() as unknown as ServerRecord[];
@@ -247,6 +272,11 @@ router.post('/test-connection', requireAdmin, async (req, res) => {
       ? 'password'
       : 'key';
 
+  if ((safeAuth === 'password' || safeAuth === 'key') && !resolvedSecret.trim()) {
+    res.status(400).json({ error: 'SSH password or private key is required for this authentication mode.' });
+    return;
+  }
+
   const result = await nodeExecutor.testConnection({
     ip: cleanIp,
     sshPort: Number(sshPort),
@@ -305,6 +335,10 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     wsPort = 80,
     stunnelPort = 444,
     udpgwPort = 7300,
+    enableDropbear = true,
+    enableWs = true,
+    enableStunnel = true,
+    enableUdpGw = true,
     panelUrl = '',
   } = req.body || {};
 
@@ -320,7 +354,13 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     return;
   }
 
-  const parsedGroupId = groupId ? Number(groupId) : null;
+  const groupCheck = resolveValidGroupId(groupId);
+  if (!groupCheck.ok) {
+    res.status(400).json({ error: 'Selected node group does not exist.' });
+    return;
+  }
+  const parsedGroupId = groupCheck.groupId;
+
   const rawToken = generateSecureToken(32); // 64 hex chars
   const tokenHash = sha256Hex(rawToken);
   const nowIso = new Date().toISOString();
@@ -328,6 +368,7 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
 
   // Optional custom panel public URL override (validated strictly as http/https origin)
   let origin = resolvePublicOrigin(req);
+  let persistedPanelUrl = '';
   if (typeof panelUrl === 'string' && panelUrl.trim()) {
     try {
       const parsed = new URL(panelUrl.trim());
@@ -336,6 +377,7 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
         return;
       }
       origin = parsed.origin;
+      persistedPanelUrl = parsed.origin;
     } catch {
       res.status(400).json({ error: 'Invalid panel URL format.' });
       return;
@@ -347,8 +389,9 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     INSERT INTO node_enrollments (
       token_hash, name, location, group_id,
       ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
+      enable_dropbear, enable_ws, enable_stunnel, enable_udpgw, panel_url,
       expires_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     tokenHash,
     cleanName,
@@ -359,6 +402,11 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     Number(wsPort),
     Number(stunnelPort),
     Number(udpgwPort),
+    enableDropbear ? 1 : 0,
+    enableWs ? 1 : 0,
+    enableStunnel ? 1 : 0,
+    enableUdpGw ? 1 : 0,
+    persistedPanelUrl,
     expiresAt,
     nowIso
   );
@@ -433,6 +481,10 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
     wsPort = 80,
     stunnelPort = 444,
     udpgwPort = 7300,
+    enableDropbear = true,
+    enableWs = true,
+    enableStunnel = true,
+    enableUdpGw = true,
   } = req.body || {};
 
   const cleanName = sanitizeText(name, 80);
@@ -453,11 +505,25 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
     return;
   }
 
+  const groupCheck = resolveValidGroupId(groupId);
+  if (!groupCheck.ok) {
+    res.status(400).json({ error: 'Selected node group does not exist.' });
+    return;
+  }
+  const parsedGroupId = groupCheck.groupId;
+
   const cleanSecret = String(secret || '').trim();
   if (!cleanSecret) {
     res.status(400).json({ error: 'Temporary root password or SSH private key is required.' });
     return;
   }
+
+  const protocolFlags = {
+    enableDropbear: Boolean(enableDropbear),
+    enableWs: Boolean(enableWs),
+    enableStunnel: Boolean(enableStunnel),
+    enableUdpGw: Boolean(enableUdpGw),
+  };
 
   const safeBootstrapAuth = authType === 'key' ? 'key' : 'password';
   const controlKey = getOrCreateControlPlaneKey();
@@ -478,6 +544,7 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
       stunnelPort: Number(stunnelPort),
       udpgwPort: Number(udpgwPort),
     },
+    protocols: protocolFlags,
   });
 
   if (!bootRes.ok) {
@@ -491,7 +558,7 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
 
   const db = getDb();
   const nowIso = new Date().toISOString();
-  const parsedGroupId = groupId ? Number(groupId) : null;
+  const servicesStatusJson = buildInitialServicesStatus(protocolFlags);
 
   const { serverId, hadExisting } = runInTransaction(() => {
     const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
@@ -503,10 +570,10 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
         UPDATE servers
         SET name = ?, location = ?, mode = 'remote',
             ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
-            enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
+            enable_dropbear = ?, enable_ws = ?, enable_stunnel = ?, enable_udpgw = ?,
             ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
             host_fingerprint = ?, os_info = ?, status = 'online', latency_ms = ?,
-            consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
+            services_status = ?, consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
         WHERE id = ?
       `).run(
         cleanName,
@@ -516,9 +583,14 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
         Number(wsPort),
         Number(stunnelPort),
         Number(udpgwPort),
+        protocolFlags.enableDropbear ? 1 : 0,
+        protocolFlags.enableWs ? 1 : 0,
+        protocolFlags.enableStunnel ? 1 : 0,
+        protocolFlags.enableUdpGw ? 1 : 0,
         bootRes.hostFingerprint,
         sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
         bootRes.latencyMs,
+        servicesStatusJson,
         nowIso,
         id
       );
@@ -529,8 +601,8 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
             name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
             enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
             ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info, latency_ms,
-            custom_config, status, last_checked_at, created_at
-          ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, ?, '', 'online', ?, ?)
+            custom_config, status, services_status, last_checked_at, created_at
+          ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'root', 'managed_key', '', ?, ?, ?, '', 'online', ?, ?, ?)
         `)
         .run(
           cleanName,
@@ -541,9 +613,14 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
           Number(wsPort),
           Number(stunnelPort),
           Number(udpgwPort),
+          protocolFlags.enableDropbear ? 1 : 0,
+          protocolFlags.enableWs ? 1 : 0,
+          protocolFlags.enableStunnel ? 1 : 0,
+          protocolFlags.enableUdpGw ? 1 : 0,
           bootRes.hostFingerprint,
           sanitizeText(bootRes.osInfo || 'Ubuntu Linux', 100),
           bootRes.latencyMs,
+          servicesStatusJson,
           nowIso,
           nowIso
         );
@@ -555,7 +632,7 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
         .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
         .get(parsedGroupId) as { id: number; server_ids: string } | undefined;
       if (grp) {
-        const ids: number[] = JSON.parse(grp.server_ids || '[]');
+        const ids = safeParseNumberArray(grp.server_ids);
         if (!ids.includes(id)) {
           ids.push(id);
           db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
@@ -612,9 +689,23 @@ router.get('/enroll/script/:token', enrollLimiter, (req, res) => {
   }
 
   const key = getOrCreateControlPlaneKey();
-  const origin = resolvePublicOrigin(req);
+  let origin = resolvePublicOrigin(req);
+  if (typeof enrollment.panel_url === 'string' && enrollment.panel_url.trim()) {
+    try {
+      const parsedOrigin = new URL(enrollment.panel_url.trim());
+      if (parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:') {
+        origin = parsedOrigin.origin;
+      }
+    } catch {
+      // Fall back to verified request/config origin
+    }
+  }
   const setupScriptB64 = loadSetupNodeScriptBase64();
   const pubKeyB64 = Buffer.from(`${key.publicKey}\n`, 'utf8').toString('base64');
+  const enDropbear = enrollment.enable_dropbear === 0 ? 0 : 1;
+  const enWs = enrollment.enable_ws === 0 ? 0 : 1;
+  const enStunnel = enrollment.enable_stunnel === 0 ? 0 : 1;
+  const enUdpgw = enrollment.enable_udpgw === 0 ? 0 : 1;
 
   const script = `#!/usr/bin/env bash
 set -euo pipefail
@@ -651,7 +742,11 @@ bash "\${TMP_SETUP}" \\
   --dropbear-port ${Number(enrollment.dropbear_port)} \\
   --ws-port ${Number(enrollment.ws_port)} \\
   --stunnel-port ${Number(enrollment.stunnel_port)} \\
-  --udpgw-port ${Number(enrollment.udpgw_port)}
+  --udpgw-port ${Number(enrollment.udpgw_port)} \\
+  --enable-dropbear ${enDropbear} \\
+  --enable-ws ${enWs} \\
+  --enable-stunnel ${enStunnel} \\
+  --enable-udpgw ${enUdpgw}
 
 # 3. Gather Public IP, OS Version, and Host Ed25519 Fingerprint for MITM Pinning
 echo "[3/4] Detecting public IP and SSH host key fingerprint..."
@@ -736,15 +831,26 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
     const existing = db.prepare('SELECT id FROM servers WHERE ip = ?').get(cleanIp) as { id: number } | undefined;
     let id: number;
 
+    const enDropbear = enrollment.enable_dropbear === 0 ? 0 : 1;
+    const enWs = enrollment.enable_ws === 0 ? 0 : 1;
+    const enStunnel = enrollment.enable_stunnel === 0 ? 0 : 1;
+    const enUdpgw = enrollment.enable_udpgw === 0 ? 0 : 1;
+    const servicesStatusJson = buildInitialServicesStatus({
+      enableDropbear: Boolean(enDropbear),
+      enableWs: Boolean(enWs),
+      enableStunnel: Boolean(enStunnel),
+      enableUdpGw: Boolean(enUdpgw),
+    });
+
     if (existing) {
       id = existing.id;
       db.prepare(`
         UPDATE servers
         SET name = ?, location = ?, mode = 'remote',
             ssh_port = ?, dropbear_port = ?, ws_port = ?, stunnel_port = ?, udpgw_port = ?,
-            enable_dropbear = 1, enable_ws = 1, enable_stunnel = 1, enable_udpgw = 1,
+            enable_dropbear = ?, enable_ws = ?, enable_stunnel = ?, enable_udpgw = ?,
             ssh_username = 'root', auth_type = 'managed_key', encrypted_secret = '',
-            host_fingerprint = ?, os_info = ?, status = 'online',
+            host_fingerprint = ?, os_info = ?, status = 'online', services_status = ?,
             consecutive_failures = 0, last_error = '', cooldown_until = NULL, last_checked_at = ?
         WHERE id = ?
       `).run(
@@ -755,8 +861,13 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
         enrollment.ws_port,
         enrollment.stunnel_port,
         enrollment.udpgw_port,
+        enDropbear,
+        enWs,
+        enStunnel,
+        enUdpgw,
         cleanFp,
         cleanOs,
+        servicesStatusJson,
         nowIso,
         id
       );
@@ -767,8 +878,8 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
             name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
             enable_dropbear, enable_ws, enable_stunnel, enable_udpgw,
             ssh_username, auth_type, encrypted_secret, host_fingerprint, os_info,
-            custom_config, status, last_checked_at, created_at
-          ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, 1, 1, 1, 1, 'root', 'managed_key', '', ?, ?, '', 'online', ?, ?)
+            custom_config, status, services_status, last_checked_at, created_at
+          ) VALUES (?, ?, ?, 'remote', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'root', 'managed_key', '', ?, ?, '', 'online', ?, ?, ?)
         `)
         .run(
           enrollment.name,
@@ -779,8 +890,13 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
           enrollment.ws_port,
           enrollment.stunnel_port,
           enrollment.udpgw_port,
+          enDropbear,
+          enWs,
+          enStunnel,
+          enUdpgw,
           cleanFp,
           cleanOs,
+          servicesStatusJson,
           nowIso,
           nowIso
         );
@@ -793,7 +909,7 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
         .prepare('SELECT id, server_ids FROM groups WHERE id = ?')
         .get(enrollment.group_id) as { id: number; server_ids: string } | undefined;
       if (grp) {
-        const ids: number[] = JSON.parse(grp.server_ids || '[]');
+        const ids = safeParseNumberArray(grp.server_ids);
         if (!ids.includes(id)) {
           ids.push(id);
           db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?').run(JSON.stringify(ids), grp.id);
@@ -886,10 +1002,6 @@ router.post('/', requireAdmin, async (req, res) => {
     res.status(400).json({ error: 'Valid node name and IP/hostname are required.' });
     return;
   }
-  if (isDisallowedRemoteHost(cleanIp)) {
-    res.status(400).json({ error: 'Loopback, link-local, and metadata hosts are not allowed for remote servers.' });
-    return;
-  }
 
   const ports = [sshPort, dropbearPort, wsPort, stunnelPort, udpgwPort];
   if (!ports.every(isValidPort)) {
@@ -916,6 +1028,10 @@ router.post('/', requireAdmin, async (req, res) => {
       ? 'password'
       : 'key';
   const rawSecret = extractBodySecret(req.body) || String(secret || '');
+  if (safeMode === 'remote' && (safeAuth === 'password' || safeAuth === 'key') && !rawSecret.trim()) {
+    res.status(400).json({ error: 'SSH password or private key is required for this authentication mode.' });
+    return;
+  }
   const encrypted =
     safeMode === 'local' || safeAuth === 'managed_key' ? '' : encryptSecret(rawSecret);
   const now = new Date().toISOString();
@@ -1043,12 +1159,19 @@ router.put('/:id', requireAdmin, (req, res) => {
       ? body.authType
       : existing.auth_type;
   const suppliedSecret = extractBodySecret(body);
+  const authTypeSwitched = nextAuthType !== existing.auth_type;
   const nextSecret =
     nextAuthType === 'local' || nextAuthType === 'managed_key'
       ? ''
       : suppliedSecret.length > 0
       ? encryptSecret(suppliedSecret)
+      : authTypeSwitched
+      ? ''
       : existing.encrypted_secret;
+  if (nextMode === 'remote' && (nextAuthType === 'password' || nextAuthType === 'key') && !nextSecret) {
+    res.status(400).json({ error: 'SSH password or private key is required for this authentication mode.' });
+    return;
+  }
   const nextFingerprint =
     body.hostFingerprint !== undefined
       ? String(body.hostFingerprint || '').trim()
@@ -1112,7 +1235,7 @@ router.delete('/:id', requireAdmin, (req, res) => {
     const groups = db.prepare('SELECT id, server_ids FROM groups').all() as Array<{ id: number; server_ids: string }>;
     const updateGrp = db.prepare('UPDATE groups SET server_ids = ? WHERE id = ?');
     for (const g of groups) {
-      const ids: number[] = JSON.parse(g.server_ids || '[]');
+      const ids = safeParseNumberArray(g.server_ids);
       if (ids.includes(serverId)) {
         updateGrp.run(JSON.stringify(ids.filter(id => id !== serverId)), g.id);
       }
@@ -1134,7 +1257,7 @@ router.post('/:id/probe', requireAdmin, async (req, res) => {
   }
 
   const metrics = await nodeExecutor.collectMetrics(server);
-  const history = JSON.parse((server as any).stats_history || '[]') as any[];
+  const history = safeParseJsonArray<any>((server as any).stats_history);
   if (metrics.reachable) {
     history.push({
       time: new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
@@ -1184,6 +1307,10 @@ router.post('/:id/protocols', requireAdmin, async (req, res) => {
     res.status(400).json({ error: 'Invalid protocol or action.' });
     return;
   }
+  if (!isActionSupportedForProtocol(protocol, action)) {
+    res.status(400).json({ error: `Unsupported action '${action}' for protocol '${protocol}'.` });
+    return;
+  }
   if (action === 'port' && !isValidPort(port)) {
     res.status(400).json({ error: 'Invalid port number.' });
     return;
@@ -1199,47 +1326,55 @@ router.post('/:id/protocols', requireAdmin, async (req, res) => {
   try {
     const execRes = await nodeExecutor.manageProtocol(server, protocol, action, port ? Number(port) : undefined);
 
-    const services = JSON.parse(server.services_status || '{}');
-    if (action === 'stop' || action === 'uninstall') {
-      services[protocol] = action === 'uninstall' ? 'not-installed' : 'inactive';
-    } else if (action === 'start' || action === 'restart' || action === 'port') {
-      services[protocol] = 'active';
-    }
+    if (execRes.ok) {
+      const services = safeParseJsonObject(server.services_status);
+      if (action === 'stop') {
+        services[protocol] = 'inactive';
+      } else if (action === 'start' || action === 'restart' || action === 'port') {
+        services[protocol] = 'active';
+      }
 
-    const portColMap: Record<string, string> = {
-      openssh: 'ssh_port',
-      dropbear: 'dropbear_port',
-      udpgw: 'udpgw_port',
-      ws: 'ws_port',
-      stunnel: 'stunnel_port',
-    };
-    const enableColMap: Record<string, string> = {
-      dropbear: 'enable_dropbear',
-      udpgw: 'enable_udpgw',
-      ws: 'enable_ws',
-      stunnel: 'enable_stunnel',
-    };
+      const portColMap: Record<string, string> = {
+        openssh: 'ssh_port',
+        dropbear: 'dropbear_port',
+        udpgw: 'udpgw_port',
+        ws: 'ws_port',
+        stunnel: 'stunnel_port',
+      };
+      const enableColMap: Record<string, string> = {
+        dropbear: 'enable_dropbear',
+        udpgw: 'enable_udpgw',
+        ws: 'enable_ws',
+        stunnel: 'enable_stunnel',
+      };
 
-    if (action === 'port' && port) {
-      db.prepare(`UPDATE servers SET ${portColMap[protocol]} = ?, services_status = ? WHERE id = ?`).run(
-        Number(port),
-        JSON.stringify(services),
-        serverId
-      );
-    } else if (enableColMap[protocol] && (action === 'stop' || action === 'uninstall' || action === 'start')) {
-      db.prepare(`UPDATE servers SET ${enableColMap[protocol]} = ?, services_status = ? WHERE id = ?`).run(
-        action === 'start' ? 1 : 0,
-        JSON.stringify(services),
-        serverId
-      );
-    } else {
-      db.prepare('UPDATE servers SET services_status = ? WHERE id = ?').run(JSON.stringify(services), serverId);
+      if (action === 'port' && port) {
+        db.prepare(`UPDATE servers SET ${portColMap[protocol]} = ?, services_status = ? WHERE id = ?`).run(
+          Number(port),
+          JSON.stringify(services),
+          serverId
+        );
+        if (protocol === 'openssh') {
+          nodeExecutor.dispose(serverId);
+        }
+      } else if (enableColMap[protocol] && (action === 'stop' || action === 'start')) {
+        db.prepare(`UPDATE servers SET ${enableColMap[protocol]} = ?, services_status = ? WHERE id = ?`).run(
+          action === 'start' ? 1 : 0,
+          JSON.stringify(services),
+          serverId
+        );
+      } else {
+        db.prepare('UPDATE servers SET services_status = ? WHERE id = ?').run(JSON.stringify(services), serverId);
+        if (protocol === 'openssh' && action === 'restart') {
+          nodeExecutor.dispose(serverId);
+        }
+      }
     }
 
     addSystemLog(
       execRes.ok ? 'info' : 'error',
       'protocols',
-      `${server.name}: ${protocol} → ${action}${port ? ` (port ${port})` : ''} ${execRes.sandbox ? '[sandbox]' : ''}`
+      `${server.name}: ${protocol} → ${action}${port ? ` (port ${port})` : ''} ${execRes.ok ? 'succeeded' : `failed: ${execRes.stderr || 'error'}`}${execRes.sandbox ? ' [sandbox]' : ''}`
     );
 
     const pendingMap = getPendingSyncMap();
@@ -1247,7 +1382,7 @@ router.post('/:id/protocols', requireAdmin, async (req, res) => {
     res.json({
       success: execRes.ok,
       sandbox: execRes.sandbox,
-      output: execRes.stdout || execRes.stderr,
+      output: execRes.ok ? execRes.stdout || 'OK' : execRes.stderr || execRes.stdout || 'Command failed',
       server: serializeServer(updated, pendingMap.get(serverId) || 0),
     });
   } catch (err: any) {
@@ -1272,7 +1407,7 @@ router.get('/:id/logs', requireAdmin, async (req, res) => {
   res.json({ serverId, service: validService, lines });
 });
 
-// Sync all assigned users onto a specific node (with automatic fallback queueing)
+// Sync all assigned users onto a specific node (with automatic persistent queue fallback)
 router.post('/:id/sync-users', requireAdmin, async (req, res) => {
   const serverId = Number(req.params.id);
   const db = getDb();
@@ -1284,45 +1419,44 @@ router.post('/:id/sync-users', requireAdmin, async (req, res) => {
 
   const groups = db.prepare('SELECT id, server_ids FROM groups').all() as Array<{ id: number; server_ids: string }>;
   const matchedGroupIds = groups
-    .filter(g => (JSON.parse(g.server_ids || '[]') as number[]).includes(serverId))
+    .filter(g => safeParseNumberArray(g.server_ids).includes(serverId))
     .map(g => g.id);
 
   if (matchedGroupIds.length === 0) {
-    res.json({ synced: 0, failed: 0 });
+    res.json({ synced: 0, failed: 0, queued: 0 });
     return;
   }
 
   const allUsers = db.prepare('SELECT * FROM users').all() as any[];
   const targetUsers = allUsers.filter(u => matchedGroupIds.includes(u.group_id));
 
-  const specs: BatchSyncUserSpec[] = [];
+  const batch: Array<{ userId: number; spec: BatchSyncUserSpec }> = [];
   for (const u of targetUsers) {
     const dec = tryDecryptSecret(u.encrypted_tunnel_password);
     if (!dec.ok || !dec.value) continue;
-    specs.push({
-      username: u.username,
-      password: dec.value,
-      expiresAt: u.expires_at,
-      maxConnections: u.max_connections,
-      quotaBytes: u.quota_bytes,
-      locked: u.status !== 'active',
+    batch.push({
+      userId: u.id,
+      spec: {
+        username: u.username,
+        password: dec.value,
+        expiresAt: u.expires_at,
+        maxConnections: u.max_connections,
+        quotaBytes: u.quota_bytes,
+        locked: shouldUserBeLocked(u),
+      },
     });
   }
 
-  const batchRes = await nodeExecutor.syncUsersBatch(server, specs);
-  if (batchRes.ok) {
-    const delStmt = db.prepare('DELETE FROM node_sync_queue WHERE server_id = ? AND username = ?');
-    for (const spec of specs) {
-      delStmt.run(serverId, spec.username);
-    }
-  }
+  const syncRes = await executeBatchUserSyncAcrossServers([server], batch);
+  const synced = syncRes.okNodes > 0 ? batch.length : 0;
+  const failed = syncRes.queuedJobs;
 
   addSystemLog(
-    batchRes.failedCount > 0 ? 'warn' : 'info',
+    failed > 0 ? 'warn' : 'info',
     'nodes',
-    `Batch-synced ${batchRes.syncedCount} user(s) onto '${server.name}' (${batchRes.failedCount} failed).`
+    `Batch-synced ${synced} user(s) onto '${server.name}'${failed > 0 ? ` (${failed} queued for retry)` : ''}.`
   );
-  res.json({ synced: batchRes.syncedCount, failed: batchRes.failedCount });
+  res.json({ synced, failed, queued: failed });
 });
 
 export default router;

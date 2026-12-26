@@ -57,6 +57,8 @@ export function Login() {
               ? 'تعداد تلاش‌های ورود بیش از حد مجاز است. لطفاً چند دقیقه صبر کنید.'
               : 'Too many login attempts. Please wait a few minutes.'
           );
+        } else if (err?.status === 403 && err?.message) {
+          setError(err.message);
         } else if (err?.status === 0 || (err?.status && err.status >= 500)) {
           setError(
             lang === 'fa'

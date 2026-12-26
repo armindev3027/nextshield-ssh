@@ -1,5 +1,12 @@
 import { Router } from 'express';
-import { addSystemLog, getAllSettings, getDb, runInTransaction } from '../db';
+import {
+  addSystemLog,
+  getAllSettings,
+  getDb,
+  getPublicBranding,
+  resolveValidGroupId,
+  runInTransaction,
+} from '../db';
 import {
   encryptSecret,
   generateSafePassword,
@@ -11,13 +18,21 @@ import {
   isValidIsoDate,
   isValidLinuxUsername,
   isValidTunnelPassword,
+  parseExpiryMode,
+  parseMaxConnections,
+  parseQuotaGb,
+  safeParseNumberArray,
   sanitizeText,
+  UserExpiryMode,
 } from '../validators';
 import { publicSubRateLimit, requireAdmin } from '../middleware/auth';
 import {
   BatchSyncUserSpec,
   buildBase64SubscriptionFeed,
+  buildSshUri,
   computeEffectiveUserStatus,
+  reconcileStoredUserStatus,
+  shouldUserBeLocked,
 } from '../domain/rules';
 import { ServerRecord } from '../services/NodeExecutor';
 import {
@@ -34,7 +49,7 @@ function getServersForGroup(groupId: number | null): ServerRecord[] {
     | { server_ids: string }
     | undefined;
   if (!group) return [];
-  const ids: number[] = JSON.parse(group.server_ids || '[]');
+  const ids = safeParseNumberArray(group.server_ids);
   if (ids.length === 0) return [];
 
   const all = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
@@ -50,25 +65,22 @@ function safeDecrypt(payload: string): string {
   return res.ok ? res.value : '';
 }
 
-function resolveValidGroupId(rawGroupId: unknown): { ok: true; groupId: number | null } | { ok: false } {
-  if (rawGroupId === undefined || rawGroupId === null || rawGroupId === '') {
-    return { ok: true, groupId: null };
-  }
-  const num = Number(rawGroupId);
-  if (!Number.isInteger(num) || num <= 0) {
-    return { ok: false };
-  }
-  const exists = getDb().prepare('SELECT id FROM groups WHERE id = ?').get(num);
-  if (!exists) {
-    return { ok: false };
-  }
-  return { ok: true, groupId: num };
-}
-
 function revokeClientAuthSessions(userId: number): void {
   const db = getDb();
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
   db.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND subject_id = ?").run(userId);
+}
+
+function isAdminUsername(username: string): boolean {
+  const clean = username.trim().toLowerCase();
+  const envUser = (process.env.ADMIN_USERNAME?.trim() || '').toLowerCase();
+  if (envUser && clean === envUser) return true;
+  if (process.env.ADMIN_PASSWORD?.trim() && clean === 'admin') return true;
+  const db = getDb();
+  const row = db
+    .prepare('SELECT 1 FROM admins WHERE LOWER(username) = LOWER(?) LIMIT 1')
+    .get(clean);
+  return Boolean(row);
 }
 
 function serializeUser(row: any, sessionCounts: Map<number, number>) {
@@ -81,7 +93,7 @@ function serializeUser(row: any, sessionCounts: Map<number, number>) {
     groupId: row.group_id,
     quotaBytes: row.quota_bytes,
     usedBytes: row.used_bytes,
-    expiryMode: row.expiry_mode as 'fixed' | 'first_connect',
+    expiryMode: row.expiry_mode as UserExpiryMode,
     expiryDays: row.expiry_days,
     expiresAt: row.expires_at,
     firstConnectedAt: row.first_connected_at,
@@ -91,6 +103,7 @@ function serializeUser(row: any, sessionCounts: Map<number, number>) {
     status: computeEffectiveStatus(row),
     note: row.note || '',
     subToken: row.sub_token,
+    subEnabled: row.sub_enabled === undefined ? true : Boolean(row.sub_enabled),
     activeSessions: sessionCounts.get(row.id) || 0,
     createdAt: row.created_at,
   };
@@ -106,7 +119,7 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
 
   const db = getDb();
   const user = db.prepare('SELECT * FROM users WHERE sub_token = ?').get(token) as any;
-  if (!user) {
+  if (!user || user.sub_enabled === 0) {
     res.status(404).json({ error: 'Subscription not found' });
     return;
   }
@@ -151,17 +164,15 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
     .prepare("SELECT id, title, message, type, created_at FROM announcements WHERE group_id = 'all' OR group_id = ? ORDER BY id DESC LIMIT 5")
     .all(String(user.group_id ?? '')) as any[];
 
+  const branding = getPublicBranding(settings);
+  const exposedPassword = isActive && tunnelPassword ? tunnelPassword : null;
+
   res.json({
-    branding: {
-      panelName: settings.panelName || 'NextShield SSH',
-      panelSubtitle: settings.panelSubtitle || 'Ubuntu SSH Tunnel & Node Control Plane',
-      panelNameFa: settings.panelNameFa || 'نکسوس کانکت',
-      panelSubtitleFa: settings.panelSubtitleFa || 'پنل مدیریت متمرکز سرورها و تونل‌های SSH',
-    },
+    branding,
     username: user.username,
     name: user.name,
     status: effectiveStatus,
-    tunnelPassword: isActive ? tunnelPassword : '',
+    tunnelPassword: exposedPassword,
     quotaBytes: user.quota_bytes,
     usedBytes: user.used_bytes,
     expiryMode: user.expiry_mode,
@@ -190,7 +201,10 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
           wsPort: s.enable_ws ? s.ws_port : null,
           stunnelPort: s.enable_stunnel ? s.stunnel_port : null,
           udpgwPort: user.enable_udpgw && s.enable_udpgw ? s.udpgw_port : null,
-          sshUri: `ssh://${encodeURIComponent(user.username)}:${encodeURIComponent(tunnelPassword)}@${s.ip}:${s.ssh_port}#${encodeURIComponent(s.name)}`,
+          customConfig: (s as any).custom_config || '',
+          sshUri: exposedPassword
+            ? buildSshUri(user.username, exposedPassword, s.ip, s.ssh_port, s.name)
+            : null,
         }))
       : [],
   });
@@ -239,16 +253,32 @@ router.post('/', requireAdmin, async (req, res) => {
     });
     return;
   }
+  if (isAdminUsername(cleanUsername)) {
+    res.status(409).json({
+      error: 'This username is reserved by an administrator account. Choose a different username.',
+    });
+    return;
+  }
   if (!isValidTunnelPassword(cleanPassword)) {
     res.status(400).json({ error: 'Password must be 4-64 visible ASCII characters without spaces.' });
     return;
   }
 
-  const parsedQuotaGb = Math.max(0, Number(quotaGb) || 0);
-  const quotaBytes = Math.round(parsedQuotaGb * 1024 * 1024 * 1024);
-  const parsedDays = Math.max(1, Math.min(3650, Math.floor(Number(expiryDays) || 30)));
-  const parsedMaxConn = Math.max(1, Math.min(100, Math.floor(Number(maxConnections) || 2)));
-  const mode = expiryMode === 'first_connect' ? 'first_connect' : 'fixed';
+  const quotaCheck = parseQuotaGb(quotaGb, 50);
+  if ('error' in quotaCheck) {
+    res.status(400).json({ error: quotaCheck.error });
+    return;
+  }
+  const quotaBytes = Math.round(quotaCheck.value * 1024 * 1024 * 1024);
+  const mode = parseExpiryMode(expiryMode, 'fixed');
+  const parsedDays =
+    mode === 'unlimited' ? 0 : Math.max(1, Math.min(3650, Math.floor(Number(expiryDays) || 30)));
+  const maxConnCheck = parseMaxConnections(maxConnections, 2);
+  if ('error' in maxConnCheck) {
+    res.status(400).json({ error: maxConnCheck.error });
+    return;
+  }
+  const parsedMaxConn = maxConnCheck.value;
   const expiresAt = mode === 'fixed'
     ? new Date(Date.now() + parsedDays * 24 * 60 * 60 * 1000).toISOString()
     : null;
@@ -343,11 +373,21 @@ router.post('/bulk', requireAdmin, async (req, res) => {
     return;
   }
   const safeCount = Math.max(1, Math.min(50, Math.floor(Number(count) || 5)));
-  const parsedQuotaGb = Math.max(0, Number(quotaGb) || 0);
-  const quotaBytes = Math.round(parsedQuotaGb * 1024 * 1024 * 1024);
-  const parsedDays = Math.max(1, Math.min(3650, Math.floor(Number(expiryDays) || 30)));
-  const parsedMaxConn = Math.max(1, Math.min(100, Math.floor(Number(maxConnections) || 2)));
-  const mode = expiryMode === 'first_connect' ? 'first_connect' : 'fixed';
+  const quotaCheck = parseQuotaGb(quotaGb, 50);
+  if ('error' in quotaCheck) {
+    res.status(400).json({ error: quotaCheck.error });
+    return;
+  }
+  const quotaBytes = Math.round(quotaCheck.value * 1024 * 1024 * 1024);
+  const mode = parseExpiryMode(expiryMode, 'first_connect');
+  const parsedDays =
+    mode === 'unlimited' ? 0 : Math.max(1, Math.min(3650, Math.floor(Number(expiryDays) || 30)));
+  const maxConnCheck = parseMaxConnections(maxConnections, 2);
+  if ('error' in maxConnCheck) {
+    res.status(400).json({ error: maxConnCheck.error });
+    return;
+  }
+  const parsedMaxConn = maxConnCheck.value;
   const expiresAt = mode === 'fixed'
     ? new Date(Date.now() + parsedDays * 24 * 60 * 60 * 1000).toISOString()
     : null;
@@ -376,7 +416,7 @@ router.post('/bulk', requireAdmin, async (req, res) => {
 
   for (let i = 1; i <= safeCount; i++) {
     const uname = `${cleanPrefix}_${baseStamp}_${i}`;
-    if (!isValidLinuxUsername(uname)) continue;
+    if (!isValidLinuxUsername(uname) || isAdminUsername(uname)) continue;
     const pass = generateSafePassword(10);
     preparedUsers.push({
       uname,
@@ -514,7 +554,10 @@ router.post('/bulk-action', requireAdmin, async (req, res) => {
         revokeClientAuthSessions(u.id);
         db.prepare('DELETE FROM users WHERE id = ?').run(u.id);
       } else if (action === 'lock' || action === 'unlock') {
-        const nextStatus = action === 'lock' ? 'disabled' : 'active';
+        const nextStatus =
+          action === 'lock'
+            ? 'disabled'
+            : reconcileStoredUserStatus({ ...u, status: 'active' });
         db.prepare('UPDATE users SET status = ? WHERE id = ?').run(nextStatus, u.id);
         if (action === 'lock') {
           revokeClientAuthSessions(u.id);
@@ -532,11 +575,9 @@ router.post('/bulk-action', requireAdmin, async (req, res) => {
           }
         }
       } else if (action === 'reset_usage') {
-        db.prepare(
-          "UPDATE users SET used_bytes = 0, status = CASE WHEN status = 'quota_exceeded' THEN 'active' ELSE status END WHERE id = ?"
-        ).run(u.id);
+        const nextStatus = reconcileStoredUserStatus({ ...u, used_bytes: 0 });
+        db.prepare('UPDATE users SET used_bytes = 0, status = ? WHERE id = ?').run(nextStatus, u.id);
         if (pass) {
-          const nextLocked = u.status === 'disabled' || u.status === 'expired';
           for (const s of oldServers) {
             pushSync(s.id, u.id, {
               username: u.username,
@@ -544,19 +585,25 @@ router.post('/bulk-action', requireAdmin, async (req, res) => {
               expiresAt: u.expires_at,
               maxConnections: u.max_connections,
               quotaBytes: u.quota_bytes,
-              locked: nextLocked,
+              locked: nextStatus !== 'active',
             });
           }
         }
       } else if (action === 'extend') {
+        if (u.expiry_mode === 'unlimited') {
+          continue; // Never downgrade an unlimited-expiry user to a fixed expiry via bulk extend
+        }
         const baseTime =
           u.expires_at && new Date(u.expires_at).getTime() > Date.now()
             ? new Date(u.expires_at).getTime()
             : Date.now();
         const nextExpires = new Date(baseTime + addDays * 24 * 60 * 60 * 1000).toISOString();
-        db.prepare(
-          "UPDATE users SET expires_at = ?, expiry_mode = 'fixed', status = CASE WHEN status = 'expired' THEN 'active' ELSE status END WHERE id = ?"
-        ).run(nextExpires, u.id);
+        const nextStatus = reconcileStoredUserStatus({ ...u, expires_at: nextExpires });
+        db.prepare("UPDATE users SET expires_at = ?, expiry_mode = 'fixed', status = ? WHERE id = ?").run(
+          nextExpires,
+          nextStatus,
+          u.id
+        );
         if (pass) {
           for (const s of oldServers) {
             pushSync(s.id, u.id, {
@@ -565,7 +612,7 @@ router.post('/bulk-action', requireAdmin, async (req, res) => {
               expiresAt: nextExpires,
               maxConnections: u.max_connections,
               quotaBytes: u.quota_bytes,
-              locked: u.status === 'disabled',
+              locked: nextStatus !== 'active',
             });
           }
         }
@@ -584,7 +631,7 @@ router.post('/bulk-action', requireAdmin, async (req, res) => {
               expiresAt: u.expires_at,
               maxConnections: u.max_connections,
               quotaBytes: u.quota_bytes,
-              locked: u.status !== 'active',
+              locked: shouldUserBeLocked(u),
             });
           }
         }
@@ -643,6 +690,7 @@ router.put('/:id', requireAdmin, async (req, res) => {
     enableUdpGw,
     status,
     note,
+    subEnabled,
   } = req.body || {};
 
   const nextName = name !== undefined ? sanitizeText(name, 80) : existing.name;
@@ -669,39 +717,70 @@ router.put('/:id', requireAdmin, async (req, res) => {
     }
     nextGroupId = groupCheck.groupId;
   }
-  const nextQuotaBytes =
-    quotaGb !== undefined ? Math.round(Math.max(0, Number(quotaGb) || 0) * 1024 * 1024 * 1024) : existing.quota_bytes;
-  const nextExpiryMode =
-    expiryMode === 'first_connect' || expiryMode === 'fixed' ? expiryMode : existing.expiry_mode;
+  let nextQuotaBytes: number = existing.quota_bytes;
+  if (quotaGb !== undefined) {
+    const quotaCheck = parseQuotaGb(quotaGb);
+    if ('error' in quotaCheck) {
+      res.status(400).json({ error: quotaCheck.error });
+      return;
+    }
+    nextQuotaBytes = Math.round(quotaCheck.value * 1024 * 1024 * 1024);
+  }
+  const nextExpiryMode = parseExpiryMode(expiryMode, existing.expiry_mode as UserExpiryMode);
   const nextExpiryDays =
-    expiryDays !== undefined
-      ? Math.max(1, Math.min(3650, Math.floor(Number(expiryDays) || existing.expiry_days)))
-      : existing.expiry_days;
+    nextExpiryMode === 'unlimited'
+      ? 0
+      : expiryDays !== undefined
+      ? Math.max(1, Math.min(3650, Math.floor(Number(expiryDays) || existing.expiry_days || 30)))
+      : Math.max(1, Number(existing.expiry_days) || 30);
 
   let nextExpiresAt: string | null = existing.expires_at;
-  if (expiresAt !== undefined) {
+  if (nextExpiryMode === 'unlimited') {
+    nextExpiresAt = null;
+  } else if (expiresAt !== undefined) {
     nextExpiresAt = expiresAt && isValidIsoDate(expiresAt) ? new Date(expiresAt).toISOString() : null;
-  } else if (nextExpiryMode === 'fixed' && expiryDays !== undefined) {
+  } else if (
+    nextExpiryMode === 'fixed' &&
+    ((expiryDays !== undefined && nextExpiryDays !== existing.expiry_days) ||
+      existing.expiry_mode !== 'fixed')
+  ) {
     nextExpiresAt = new Date(Date.now() + nextExpiryDays * 24 * 60 * 60 * 1000).toISOString();
   } else if (nextExpiryMode === 'first_connect' && !existing.first_connected_at) {
     nextExpiresAt = null;
   }
 
-  const nextMaxConn =
-    maxConnections !== undefined
-      ? Math.max(1, Math.min(100, Math.floor(Number(maxConnections) || 2)))
-      : existing.max_connections;
+  let nextMaxConn: number = existing.max_connections;
+  if (maxConnections !== undefined) {
+    const maxConnCheck = parseMaxConnections(maxConnections);
+    if ('error' in maxConnCheck) {
+      res.status(400).json({ error: maxConnCheck.error });
+      return;
+    }
+    nextMaxConn = maxConnCheck.value;
+  }
   const nextUdp = enableUdpGw !== undefined ? (enableUdpGw ? 1 : 0) : existing.enable_udpgw;
-  const nextStatus =
-    status === 'active' || status === 'disabled' ? status : existing.status;
+  const baseStatus =
+    status === 'active' || status === 'disabled'
+      ? status
+      : existing.status === 'disabled'
+      ? 'disabled'
+      : 'active';
+  const nextStatus = reconcileStoredUserStatus({
+    status: baseStatus,
+    quota_bytes: nextQuotaBytes,
+    used_bytes: existing.used_bytes,
+    expires_at: nextExpiresAt,
+  });
   const nextNote = note !== undefined ? sanitizeText(note, 200) : existing.note;
+  const nextSubEnabled =
+    subEnabled !== undefined ? (subEnabled ? 1 : 0) : existing.sub_enabled ?? 1;
 
   runInTransaction(() => {
     db.prepare(`
       UPDATE users
       SET name = ?, password_hash = ?, encrypted_tunnel_password = ?, group_id = ?,
           quota_bytes = ?, expiry_mode = ?, expiry_days = ?, expires_at = ?,
-          max_connections = ?, enable_udpgw = ?, status = ?, note = ?
+          max_connections = ?, enable_udpgw = ?, status = ?, note = ?, sub_enabled = ?
       WHERE id = ?
     `).run(
       nextName,
@@ -716,6 +795,7 @@ router.put('/:id', requireAdmin, async (req, res) => {
       nextUdp,
       nextStatus,
       nextNote,
+      nextSubEnabled,
       userId
     );
 
@@ -759,7 +839,10 @@ router.post('/:id/toggle', requireAdmin, async (req, res) => {
     return;
   }
 
-  const nextStatus = user.status === 'disabled' ? 'active' : 'disabled';
+  const nextStatus =
+    user.status === 'disabled'
+      ? reconcileStoredUserStatus({ ...user, status: 'active' })
+      : 'disabled';
   runInTransaction(() => {
     db.prepare('UPDATE users SET status = ? WHERE id = ?').run(nextStatus, userId);
     if (nextStatus === 'disabled') {
@@ -768,18 +851,19 @@ router.post('/:id/toggle', requireAdmin, async (req, res) => {
   });
 
   const servers = getServersForGroup(user.group_id);
+  const shouldLock = nextStatus !== 'active';
   await executeUserSyncAcrossServers(
     servers,
-    nextStatus === 'disabled' ? 'lock_user' : 'unlock_user',
+    shouldLock ? 'lock_user' : 'unlock_user',
     { userId, username: user.username }
   );
 
-  addSystemLog('info', 'users', `User '${user.username}' ${nextStatus === 'disabled' ? 'locked' : 'unlocked'}.`);
+  addSystemLog('info', 'users', `User '${user.username}' ${shouldLock ? 'locked' : 'unlocked'} (status: ${nextStatus}).`);
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
   res.json({ user: serializeUser(updated, new Map()) });
 });
 
-// Reset bandwidth usage
+// Reset bandwidth usage (never unlocks disabled or expired users)
 router.post('/:id/reset-usage', requireAdmin, async (req, res) => {
   const userId = Number(req.params.id);
   const db = getDb();
@@ -789,16 +873,19 @@ router.post('/:id/reset-usage', requireAdmin, async (req, res) => {
     return;
   }
 
-  db.prepare("UPDATE users SET used_bytes = 0, status = CASE WHEN status = 'quota_exceeded' THEN 'active' ELSE status END WHERE id = ?").run(userId);
+  const nextStatus = reconcileStoredUserStatus({ ...user, used_bytes: 0 });
+  db.prepare('UPDATE users SET used_bytes = 0, status = ? WHERE id = ?').run(nextStatus, userId);
   const servers = getServersForGroup(user.group_id);
-  await executeUserSyncAcrossServers(servers, 'unlock_user', { userId, username: user.username });
+  if (nextStatus === 'active') {
+    await executeUserSyncAcrossServers(servers, 'unlock_user', { userId, username: user.username });
+  }
 
-  addSystemLog('info', 'users', `Bandwidth usage reset for user '${user.username}'.`);
+  addSystemLog('info', 'users', `Bandwidth usage reset for user '${user.username}' (status: ${nextStatus}).`);
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
   res.json({ user: serializeUser(updated, new Map()) });
 });
 
-// Quick extend expiration by N days
+// Quick extend expiration by N days (preserves disabled and quota_exceeded locks)
 router.post('/:id/extend', requireAdmin, async (req, res) => {
   const userId = Number(req.params.id);
   const addDays = Math.max(1, Math.min(365, Math.floor(Number(req.body?.days) || 30)));
@@ -809,14 +896,21 @@ router.post('/:id/extend', requireAdmin, async (req, res) => {
     return;
   }
 
+  if (user.expiry_mode === 'unlimited') {
+    res.json({ user: serializeUser(user, new Map()) });
+    return;
+  }
+
   const baseTime =
     user.expires_at && new Date(user.expires_at).getTime() > Date.now()
       ? new Date(user.expires_at).getTime()
       : Date.now();
   const nextExpires = new Date(baseTime + addDays * 24 * 60 * 60 * 1000).toISOString();
+  const nextStatus = reconcileStoredUserStatus({ ...user, expires_at: nextExpires });
 
-  db.prepare("UPDATE users SET expires_at = ?, expiry_mode = 'fixed', status = CASE WHEN status = 'expired' THEN 'active' ELSE status END WHERE id = ?").run(
+  db.prepare("UPDATE users SET expires_at = ?, expiry_mode = 'fixed', status = ? WHERE id = ?").run(
     nextExpires,
+    nextStatus,
     userId
   );
 
@@ -829,10 +923,10 @@ router.post('/:id/extend', requireAdmin, async (req, res) => {
     expiresAt: nextExpires,
     maxConnections: user.max_connections,
     quotaBytes: user.quota_bytes,
-    locked: false,
+    locked: nextStatus !== 'active',
   });
 
-  addSystemLog('info', 'users', `Extended expiry for '${user.username}' by ${addDays} days.`);
+  addSystemLog('info', 'users', `Extended expiry for '${user.username}' by ${addDays} days (status: ${nextStatus}).`);
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
   res.json({ user: serializeUser(updated, new Map()) });
 });

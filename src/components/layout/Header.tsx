@@ -15,6 +15,7 @@ interface HeaderProps {
 const ROUTE_BREADCRUMBS: Record<string, string> = {
   '/admin': 'nav.dashboard',
   '/admin/clients': 'nav.clients',
+  '/admin/plans': 'nav.plans',
   '/admin/servers': 'nav.servers',
   '/admin/groups': 'nav.groups',
   '/admin/sessions': 'nav.sessions',

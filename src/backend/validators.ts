@@ -170,11 +170,93 @@ export function isValidIsoDate(dateStr: unknown): dateStr is string {
   return !Number.isNaN(d.getTime());
 }
 
+export function isValidFingerprint(fp: unknown): boolean {
+  if (!fp) return true;
+  return typeof fp === 'string' && /^SHA256:[A-Za-z0-9+/=-]{20,80}$/.test(fp.trim());
+}
+
+export function parseQuotaGb(
+  raw: unknown,
+  defaultValue?: number
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    if (defaultValue !== undefined) return { ok: true, value: defaultValue };
+    return { ok: false, error: 'Quota must be a non-negative number (0 for unlimited).' };
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num) || num < 0 || num > 1_000_000) {
+    return { ok: false, error: 'Quota must be a non-negative number (0 for unlimited).' };
+  }
+  return { ok: true, value: num };
+}
+
+export type UserExpiryMode = 'fixed' | 'first_connect' | 'unlimited';
+
+export function parseExpiryMode(raw: unknown, fallback: UserExpiryMode = 'fixed'): UserExpiryMode {
+  if (raw === 'fixed' || raw === 'first_connect' || raw === 'unlimited') return raw;
+  return fallback;
+}
+
+export function parseMaxConnections(
+  raw: unknown,
+  defaultValue?: number
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    if (defaultValue !== undefined) return { ok: true, value: defaultValue };
+    return { ok: false, error: 'Max connections must be an integer between 0 (unlimited) and 100.' };
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isInteger(num) || num < 0 || num > 100) {
+    return { ok: false, error: 'Max connections must be an integer between 0 (unlimited) and 100.' };
+  }
+  return { ok: true, value: num };
+}
+
+export type PlanCurrencyCode = 'IRT' | 'USD' | 'EUR' | 'USDT';
+
+export function parsePlanCurrency(raw: unknown, fallback: PlanCurrencyCode = 'IRT'): PlanCurrencyCode {
+  const val = String(raw || '').trim().toUpperCase();
+  if (val === 'IRT' || val === 'USD' || val === 'EUR' || val === 'USDT') return val;
+  return fallback;
+}
+
+export function parsePlanPrice(
+  raw: unknown,
+  defaultValue = 0
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: defaultValue };
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num) || num < 0 || num > 1_000_000_000) {
+    return { ok: false, error: 'Plan price must be a non-negative number.' };
+  }
+  return { ok: true, value: Math.round(num * 100) / 100 };
+}
+
+export function sanitizeSafeContactUrl(raw: unknown): string {
+  const str = String(raw || '').trim().slice(0, 300);
+  if (!str) return '';
+  if (/^@[A-Za-z0-9_]{3,64}$/.test(str)) {
+    return `https://t.me/${str.slice(1)}`;
+  }
+  try {
+    const parsed = new URL(str);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:' || parsed.protocol === 'tg:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 export type ManagedProtocol = 'openssh' | 'dropbear' | 'udpgw' | 'ws' | 'stunnel';
-export type ProtocolAction = 'start' | 'stop' | 'restart' | 'install' | 'uninstall' | 'port';
+export type ProtocolAction = 'start' | 'stop' | 'restart' | 'port';
 
 const VALID_PROTOCOLS = new Set<ManagedProtocol>(['openssh', 'dropbear', 'udpgw', 'ws', 'stunnel']);
-const VALID_ACTIONS = new Set<ProtocolAction>(['start', 'stop', 'restart', 'install', 'uninstall', 'port']);
+const VALID_ACTIONS = new Set<ProtocolAction>(['start', 'stop', 'restart', 'port']);
+const OPENSSH_ACTIONS = new Set<ProtocolAction>(['restart', 'port']);
 
 export function isValidProtocol(p: unknown): p is ManagedProtocol {
   return typeof p === 'string' && VALID_PROTOCOLS.has(p as ManagedProtocol);
@@ -182,6 +264,49 @@ export function isValidProtocol(p: unknown): p is ManagedProtocol {
 
 export function isValidProtocolAction(a: unknown): a is ProtocolAction {
   return typeof a === 'string' && VALID_ACTIONS.has(a as ProtocolAction);
+}
+
+export function isActionSupportedForProtocol(protocol: ManagedProtocol, action: ProtocolAction): boolean {
+  if (protocol === 'openssh') {
+    return OPENSSH_ACTIONS.has(action);
+  }
+  return VALID_ACTIONS.has(action);
+}
+
+export function safeParseJsonObject<T extends Record<string, any> = Record<string, any>>(
+  raw: unknown,
+  fallback: T = {} as T
+): T {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as T;
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as T;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function safeParseJsonArray<T = unknown>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function safeParseNumberArray(raw: unknown): number[] {
+  return safeParseJsonArray(raw)
+    .map(Number)
+    .filter(n => Number.isInteger(n) && n > 0);
 }
 
 export function sanitizeText(value: unknown, maxLen = 256): string {

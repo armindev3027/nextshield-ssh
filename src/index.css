@@ -54,31 +54,45 @@
     font-family: "JetBrains Mono", "Vazirmatn", ui-monospace, SFMono-Regular, monospace;
   }
 
+  select {
+    line-height: normal;
+  }
+
+  select option {
+    background-color: #ffffff;
+    color: #18181b;
+  }
+
+  html.dark select option {
+    background-color: #18181b;
+    color: #f4f4f5;
+  }
+
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
 
-  /* Subtle, precision scrollbars matching Linear / Apple aesthetic */
-  * {
+  /* Subtle, precision scrollbars matching Linear / Apple aesthetic (scoped away from native <select>) */
+  *:not(select) {
     scrollbar-width: thin;
     scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
   }
 
-  *::-webkit-scrollbar {
+  *:not(select)::-webkit-scrollbar {
     width: 6px;
     height: 6px;
   }
 
-  *::-webkit-scrollbar-track {
+  *:not(select)::-webkit-scrollbar-track {
     background: transparent;
   }
 
-  *::-webkit-scrollbar-thumb {
+  *:not(select)::-webkit-scrollbar-thumb {
     background-color: rgba(113, 113, 122, 0.35);
     border-radius: 9999px;
   }
 
-  *::-webkit-scrollbar-thumb:hover {
+  *:not(select)::-webkit-scrollbar-thumb:hover {
     background-color: rgba(113, 113, 122, 0.55);
   }
 }

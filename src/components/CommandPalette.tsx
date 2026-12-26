@@ -9,6 +9,7 @@ import {
   FileText,
   Layers,
   LayoutDashboard,
+  Package,
   Plus,
   Radio,
   Search,
@@ -118,6 +119,7 @@ export function CommandPalette({ isOpen, onClose }: CommandPaletteProps) {
     const pages: CommandItem[] = [
       { id: 'pg-dash', section: 'pages', label: t('nav.dashboard'), sublabel: '/admin', icon: LayoutDashboard, onSelect: () => { navigate('/admin'); onClose(); } },
       { id: 'pg-clients', section: 'pages', label: t('nav.clients'), sublabel: '/admin/clients', icon: Users, onSelect: () => { navigate('/admin/clients'); onClose(); } },
+      { id: 'pg-plans', section: 'pages', label: t('nav.plans'), sublabel: '/admin/plans', icon: Package, onSelect: () => { navigate('/admin/plans'); onClose(); } },
       { id: 'pg-servers', section: 'pages', label: t('nav.servers'), sublabel: '/admin/servers', icon: Server, onSelect: () => { navigate('/admin/servers'); onClose(); } },
       { id: 'pg-groups', section: 'pages', label: t('nav.groups'), sublabel: '/admin/groups', icon: Layers, onSelect: () => { navigate('/admin/groups'); onClose(); } },
       { id: 'pg-sessions', section: 'pages', label: t('nav.sessions'), sublabel: '/admin/sessions', icon: Radio, onSelect: () => { navigate('/admin/sessions'); onClose(); } },

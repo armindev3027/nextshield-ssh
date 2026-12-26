@@ -1,6 +1,8 @@
 import { Router } from 'express';
-import { addSystemLog, getAllSettings, getDb, runInTransaction } from '../db';
+import { addSystemLog, getAllSettings, getDb, getPublicBranding, runInTransaction } from '../db';
 import {
+  encryptSecret,
+  generateSafePassword,
   generateSecureToken,
   hashPassword,
   hashPasswordAsync,
@@ -8,8 +10,14 @@ import {
   tryDecryptSecret,
   verifyPasswordAsync,
 } from '../crypto';
-import { computeEffectiveUserStatus } from '../domain/rules';
-import { isValidAdminUsername, isValidPassword } from '../validators';
+import { computeEffectiveUserStatus, shouldUserBeLocked } from '../domain/rules';
+import {
+  isValidAdminUsername,
+  isValidPassword,
+  isValidTunnelPassword,
+  safeParseNumberArray,
+  sanitizeSafeContactUrl,
+} from '../validators';
 import {
   clearSessionCookie,
   loginRateLimit,
@@ -18,6 +26,9 @@ import {
   SESSION_TTL_SECONDS,
   setSessionCookie,
 } from '../middleware/auth';
+import { serializePlan } from './plans';
+import { nodeExecutor, ServerRecord } from '../services/NodeExecutor';
+import { executeUserSyncAcrossServers } from '../services/SyncQueue';
 import crypto from 'crypto';
 
 const router = Router();
@@ -59,18 +70,10 @@ function createAuthSession(role: 'admin' | 'client', subjectId: number, username
 router.get('/status', (_req, res) => {
   const envAdmin = getEnvAdminCredentials();
   const adminCount = getAdminCount();
-  const settings = getAllSettings();
 
   res.json({
     needsBootstrap: !envAdmin && adminCount === 0,
-    branding: {
-      panelName: settings.panelName || 'NextShield SSH',
-      panelSubtitle: settings.panelSubtitle || 'Secure Network Control Plane',
-      panelNameFa: settings.panelNameFa || 'نکسوس کانکت',
-      panelSubtitleFa: settings.panelSubtitleFa || 'سامانه مدیریت متمرکز شبکه',
-      primaryColor: settings.primaryColor || '#10b981',
-      defaultLanguage: (settings.defaultLanguage === 'en' ? 'en' : 'fa') as 'en' | 'fa',
-    },
+    branding: getPublicBranding(),
   });
 });
 
@@ -144,56 +147,54 @@ router.post('/login', loginRateLimit, async (req, res) => {
 
   const cleanUser = username.trim();
   const db = getDb();
+  let ranScrypt = false;
 
   // 1. Environment-configured admin takes precedence
   const envAdmin = getEnvAdminCredentials();
-  if (envAdmin) {
-    const userMatches = timingSafeStringEqual(cleanUser, envAdmin.username);
+  if (envAdmin && timingSafeStringEqual(cleanUser.toLowerCase(), envAdmin.username.toLowerCase())) {
     const passMatches = timingSafeStringEqual(password, envAdmin.password);
-    if (userMatches) {
-      // Run constant scrypt work regardless of password match to eliminate timing oracle
-      await verifyPasswordAsync(password, DUMMY_HASH);
-      if (passMatches) {
-        const token = createAuthSession('admin', 0, cleanUser);
-        setSessionCookie(req, res, token);
-        addSystemLog('info', 'auth', `Admin '${cleanUser}' signed in.`);
-        res.json({
-          token,
-          user: { id: 0, username: cleanUser, name: 'Administrator', role: 'admin' },
-        });
-        return;
-      }
-      res.status(401).json({ error: 'Invalid credentials.' });
+    // Run constant scrypt work regardless of password match to eliminate timing oracle
+    await verifyPasswordAsync(password, DUMMY_HASH);
+    if (passMatches) {
+      const token = createAuthSession('admin', 0, envAdmin.username);
+      setSessionCookie(req, res, token);
+      addSystemLog('info', 'auth', `Admin '${envAdmin.username}' signed in.`);
+      res.json({
+        token,
+        user: { id: 0, username: envAdmin.username, name: 'Administrator', role: 'admin' },
+      });
       return;
     }
+    res.status(401).json({ error: 'Invalid credentials.' });
+    return;
   }
 
   // 2. Database admin account
   const admin = db
-    .prepare('SELECT id, username, password_hash FROM admins WHERE username = ?')
+    .prepare('SELECT id, username, password_hash FROM admins WHERE LOWER(username) = LOWER(?)')
     .get(cleanUser) as { id: number; username: string; password_hash: string } | undefined;
 
   if (admin) {
-    if (!(await verifyPasswordAsync(password, admin.password_hash))) {
-      res.status(401).json({ error: 'Invalid credentials.' });
+    ranScrypt = true;
+    if (await verifyPasswordAsync(password, admin.password_hash)) {
+      const token = createAuthSession('admin', admin.id, admin.username);
+      setSessionCookie(req, res, token);
+      addSystemLog('info', 'auth', `Admin '${admin.username}' signed in.`);
+      res.json({
+        token,
+        user: { id: admin.id, username: admin.username, name: 'Administrator', role: 'admin' },
+      });
       return;
     }
-    const token = createAuthSession('admin', admin.id, admin.username);
-    setSessionCookie(req, res, token);
-    addSystemLog('info', 'auth', `Admin '${admin.username}' signed in.`);
-    res.json({
-      token,
-      user: { id: admin.id, username: admin.username, name: 'Administrator', role: 'admin' },
-    });
-    return;
   }
 
-  // 3. Client portal account
+  // 3. Client portal account (case-insensitive lookup; also handles any legacy admin/client username overlap)
   const client = db
-    .prepare('SELECT * FROM users WHERE username = ?')
+    .prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?)')
     .get(cleanUser) as any;
 
   if (client) {
+    ranScrypt = true;
     const passwordOk = await verifyPasswordAsync(password, client.password_hash);
     if (passwordOk) {
       const effectiveStatus = computeEffectiveUserStatus(client);
@@ -219,7 +220,9 @@ router.post('/login', loginRateLimit, async (req, res) => {
   }
 
   // Constant-time padding when account does not exist
-  await verifyPasswordAsync(password, DUMMY_HASH);
+  if (!ranScrypt) {
+    await verifyPasswordAsync(password, DUMMY_HASH);
+  }
   res.status(401).json({ error: 'Invalid credentials.' });
 });
 
@@ -277,7 +280,7 @@ router.get('/me', requireAuth, (req, res) => {
   const group = client.group_id
     ? (db.prepare('SELECT * FROM groups WHERE id = ?').get(client.group_id) as any)
     : null;
-  const serverIds: number[] = group ? JSON.parse(group.server_ids || '[]') : [];
+  const serverIds: number[] = group ? safeParseNumberArray(group.server_ids) : [];
 
   const allServers = db.prepare(`
     SELECT id, name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
@@ -285,32 +288,39 @@ router.get('/me', requireAuth, (req, res) => {
     FROM servers
   `).all() as any[];
 
-  const assignedServers = allServers
-    .filter(s => serverIds.includes(s.id))
-    .map(s => ({
-      id: s.id,
-      name: s.name,
-      ip: s.ip,
-      location: s.location,
-      mode: s.mode,
-      sshPort: s.ssh_port,
-      dropbearPort: s.dropbear_port,
-      wsPort: s.ws_port,
-      stunnelPort: s.stunnel_port,
-      udpgwPort: s.udpgw_port,
-      enableDropbear: Boolean(s.enable_dropbear),
-      enableWs: Boolean(s.enable_ws),
-      enableStunnel: Boolean(s.enable_stunnel),
-      enableUdpGw: Boolean(s.enable_udpgw),
-      customConfig: s.custom_config || '',
-      status: s.status,
-      latencyMs: Number(s.latency_ms || 0),
-      servicesStatus: JSON.parse(s.services_status || '{}'),
-    }));
+  const assignedServers =
+    effectiveStatus === 'active'
+      ? allServers
+          .filter(s => serverIds.includes(s.id))
+          .map(s => ({
+            id: s.id,
+            name: s.name,
+            ip: s.ip,
+            location: s.location,
+            sshPort: s.ssh_port,
+            dropbearPort: s.dropbear_port,
+            wsPort: s.ws_port,
+            stunnelPort: s.stunnel_port,
+            udpgwPort: s.udpgw_port,
+            enableDropbear: Boolean(s.enable_dropbear),
+            enableWs: Boolean(s.enable_ws),
+            enableStunnel: Boolean(s.enable_stunnel),
+            enableUdpGw: Boolean(s.enable_udpgw),
+            customConfig: s.custom_config || '',
+            status: s.status,
+            latencyMs: Number(s.latency_ms || 0),
+          }))
+      : [];
 
   const announcements = db
     .prepare('SELECT * FROM announcements WHERE group_id = ? OR group_id = ? ORDER BY id DESC')
     .all('all', String(client.group_id ?? '')) as any[];
+
+  const publicPlans = (
+    db.prepare('SELECT * FROM plans WHERE is_active = 1 AND is_public = 1 ORDER BY sort_order ASC, id ASC').all() as any[]
+  ).map(serializePlan);
+  const rawSettings = getAllSettings();
+  const renewalUrl = sanitizeSafeContactUrl(rawSettings.renewalUrl || '');
 
   res.json({
     role: 'client',
@@ -332,6 +342,7 @@ router.get('/me', requireAuth, (req, res) => {
       enableUdpGw: Boolean(client.enable_udpgw),
       status: effectiveStatus,
       subToken: client.sub_token,
+      subEnabled: client.sub_enabled === undefined ? true : Boolean(client.sub_enabled),
     },
     servers: assignedServers,
     announcements: announcements.map(a => ({
@@ -342,6 +353,165 @@ router.get('/me', requireAuth, (req, res) => {
       groupId: a.group_id,
       createdAt: a.created_at,
     })),
+    availablePlans: publicPlans,
+    renewalUrl,
+  });
+});
+
+// Client self-service: enable or disable public subscription link (/sub/:token)
+router.post('/client/toggle-sub', requireAuth, (req, res) => {
+  if (req.auth?.role !== 'client') {
+    res.status(403).json({ error: 'Client account access required.' });
+    return;
+  }
+
+  const db = getDb();
+  const client = db.prepare('SELECT id, username, sub_enabled, status, quota_bytes, used_bytes, expires_at FROM users WHERE id = ?').get(
+    req.auth.subjectId
+  ) as any;
+  if (!client) {
+    res.status(404).json({ error: 'Client account not found.' });
+    return;
+  }
+  if (computeEffectiveUserStatus(client) === 'disabled') {
+    res.status(403).json({ error: 'Account is disabled.' });
+    return;
+  }
+
+  const currentEnabled = client.sub_enabled === undefined ? true : Boolean(client.sub_enabled);
+  const nextEnabled =
+    typeof req.body?.enabled === 'boolean' ? req.body.enabled : !currentEnabled;
+
+  db.prepare('UPDATE users SET sub_enabled = ? WHERE id = ?').run(nextEnabled ? 1 : 0, client.id);
+  addSystemLog(
+    'info',
+    'auth',
+    `Client '${client.username}' ${nextEnabled ? 'enabled' : 'disabled'} their public subscription link.`
+  );
+  res.json({ success: true, subEnabled: nextEnabled });
+});
+
+// Client self-service: immediately revoke old /sub/:token link and generate a new token
+router.post('/client/rotate-sub', requireAuth, (req, res) => {
+  if (req.auth?.role !== 'client') {
+    res.status(403).json({ error: 'Client account access required.' });
+    return;
+  }
+
+  const db = getDb();
+  const client = db.prepare('SELECT id, username, status, quota_bytes, used_bytes, expires_at FROM users WHERE id = ?').get(
+    req.auth.subjectId
+  ) as any;
+  if (!client) {
+    res.status(404).json({ error: 'Client account not found.' });
+    return;
+  }
+  if (computeEffectiveUserStatus(client) === 'disabled') {
+    res.status(403).json({ error: 'Account is disabled.' });
+    return;
+  }
+
+  const nextToken = generateSecureToken(16);
+  db.prepare('UPDATE users SET sub_token = ? WHERE id = ?').run(nextToken, client.id);
+  addSystemLog('info', 'auth', `Client '${client.username}' rotated their public subscription link.`);
+  res.json({ success: true, subToken: nextToken });
+});
+
+// Client self-service: change or regenerate tunnel password, sync to nodes, and kick active sessions
+router.post('/client/rotate-password', requireAuth, async (req, res) => {
+  if (req.auth?.role !== 'client') {
+    res.status(403).json({ error: 'Client account access required.' });
+    return;
+  }
+
+  const db = getDb();
+  const client = db.prepare('SELECT * FROM users WHERE id = ?').get(req.auth.subjectId) as any;
+  if (!client) {
+    res.status(404).json({ error: 'Client account not found.' });
+    return;
+  }
+  const effectiveStatus = computeEffectiveUserStatus(client);
+  if (effectiveStatus !== 'active') {
+    res.status(403).json({
+      error:
+        effectiveStatus === 'disabled'
+          ? 'Account is disabled.'
+          : 'Subscription is inactive. Renew or reset quota before rotating credentials.',
+    });
+    return;
+  }
+
+  const rawNewPass = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+  const nextPassword = rawNewPass || generateSafePassword(12);
+  if (!isValidTunnelPassword(nextPassword)) {
+    res.status(400).json({ error: 'Password must be 4-64 visible ASCII characters without spaces.' });
+    return;
+  }
+
+  const nextHash = await hashPasswordAsync(nextPassword);
+  const nextEncrypted = encryptSecret(nextPassword);
+  let activeSessions: Array<{ id: string; server_id: number; pid: number }> = [];
+
+  runInTransaction(() => {
+    activeSessions = db
+      .prepare('SELECT id, server_id, pid FROM sessions WHERE user_id = ?')
+      .all(client.id) as Array<{ id: string; server_id: number; pid: number }>;
+    db.prepare('UPDATE users SET password_hash = ?, encrypted_tunnel_password = ? WHERE id = ?').run(
+      nextHash,
+      nextEncrypted,
+      client.id
+    );
+    // Revoke all other portal sessions for this client while keeping current session logged in
+    db.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND subject_id = ? AND token != ?").run(
+      client.id,
+      req.auth!.tokenHash
+    );
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(client.id);
+  });
+
+  const group = client.group_id
+    ? (db.prepare('SELECT server_ids FROM groups WHERE id = ?').get(client.group_id) as { server_ids: string } | undefined)
+    : undefined;
+  const serverIds = group ? safeParseNumberArray(group.server_ids) : [];
+  const allServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+  const assignedServers = allServers.filter(s => serverIds.includes(s.id));
+  const serverById = new Map<number, ServerRecord>(allServers.map(s => [s.id, s]));
+
+  // Sync the new password to nodes FIRST so disconnected devices cannot reconnect with the old password
+  const { okCount, queuedCount } = await executeUserSyncAcrossServers(assignedServers, 'sync_user', {
+    userId: client.id,
+    username: client.username,
+    password: nextPassword,
+    expiresAt: client.expires_at,
+    maxConnections: client.max_connections,
+    quotaBytes: client.quota_bytes,
+    locked: shouldUserBeLocked(client),
+  });
+
+  // Then kick any active SSH PIDs cleanly without aborting if a single node is unreachable
+  let kickedCount = 0;
+  for (const sess of activeSessions) {
+    const srv = serverById.get(sess.server_id);
+    if (!srv) continue;
+    try {
+      const kickRes = await nodeExecutor.killPid(srv, sess.pid);
+      if (kickRes.ok) kickedCount += 1;
+    } catch {
+      // Ignore transient per-node kill failures; password is already rotated
+    }
+  }
+
+  addSystemLog(
+    queuedCount > 0 ? 'warn' : 'info',
+    'auth',
+    `Client '${client.username}' rotated tunnel password (${okCount}/${assignedServers.length} node(s) synced, ${kickedCount} session(s) terminated).`
+  );
+  res.json({
+    success: true,
+    tunnelPassword: nextPassword,
+    kickedSessions: kickedCount,
+    syncedNodes: okCount,
+    queuedNodes: queuedCount,
   });
 });
 

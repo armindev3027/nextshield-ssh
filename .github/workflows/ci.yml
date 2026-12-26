@@ -26,7 +26,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Verify shell scripts (syntax & LF endings)
+      - name: Verify shell scripts & embedded Python (syntax & LF endings)
         run: |
           bash -n scripts/install-panel.sh
           bash -n scripts/setup-node.sh
@@ -34,6 +34,19 @@ jobs:
             echo "CRLF line endings detected in shell scripts!" >&2
             exit 1
           fi
+          python3 - <<'PY'
+          import py_compile, re, tempfile, pathlib
+          text = pathlib.Path("scripts/setup-node.sh").read_text(encoding="utf-8")
+          for marker in ("PYEOF", "AGENTEOF"):
+              m = re.search(rf"cat <<'{marker}' > [^\n]+\n(.*?)\n{marker}\n", text, re.S)
+              assert m, f"Missing embedded Python heredoc {marker}"
+              with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+                  tmp.write(m.group(1))
+                  tmp_path = tmp.name
+              py_compile.compile(tmp_path, doraise=True)
+              pathlib.Path(tmp_path).unlink(missing_ok=True)
+          print("Embedded Python scripts compiled cleanly.")
+          PY
 
       - name: TypeScript typecheck
         run: npm run lint
@@ -59,6 +72,15 @@ jobs:
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:39123/api/auth/status | grep -q "NextShield SSH"; then
               curl -fsSI http://127.0.0.1:39123/api/auth/status | grep -iq "x-frame-options: DENY"
+              # Ensure backend bundle & sourcemaps are never exposed via static middleware
+              if curl -fsS http://127.0.0.1:39123/server.cjs.map | grep -q "sourcesContent"; then
+                echo "SECURITY FAIL: /server.cjs.map is publicly accessible!" >&2
+                exit 1
+              fi
+              if curl -fsS http://127.0.0.1:39123/server.cjs | grep -q "node:sqlite"; then
+                echo "SECURITY FAIL: /server.cjs is publicly accessible!" >&2
+                exit 1
+              fi
               echo "Production smoke test passed."
               exit 0
             fi
@@ -68,7 +90,7 @@ jobs:
           exit 1
 
   docker:
-    name: Docker Build Check
+    name: Docker Build & Runtime Smoke Check
     runs-on: ubuntu-latest
     needs: verify
     steps:
@@ -77,3 +99,27 @@ jobs:
 
       - name: Build Docker image
         run: docker build --no-cache -t nextshield-ssh:ci .
+
+      - name: Smoke-test Docker container (non-root, health, no source leak)
+        run: |
+          CID=$(docker run -d --rm -p 39124:3000 -e VAULT_SECRET=ci-docker-smoke-secret-1234567890 nextshield-ssh:ci)
+          trap 'docker stop "$CID" >/dev/null 2>&1 || true' EXIT
+          UID_IN_CONTAINER=$(docker exec "$CID" id -u)
+          if [ "$UID_IN_CONTAINER" = "0" ]; then
+            echo "SECURITY FAIL: Container is running as root!" >&2
+            exit 1
+          fi
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:39124/api/auth/status | grep -q "NextShield SSH"; then
+              if curl -fsS http://127.0.0.1:39124/server.cjs.map | grep -q "sourcesContent"; then
+                echo "SECURITY FAIL: /server.cjs.map exposed in Docker!" >&2
+                exit 1
+              fi
+              echo "Docker runtime smoke test passed (UID=${UID_IN_CONTAINER})."
+              exit 0
+            fi
+            sleep 0.5
+          done
+          docker logs "$CID" >&2 || true
+          echo "Docker container failed to become ready." >&2
+          exit 1

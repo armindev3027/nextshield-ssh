@@ -12,10 +12,17 @@ services:
     build: .
     container_name: nextshield-ssh
     restart: unless-stopped
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "${PORT:-3000}:${PORT:-3000}"
     volumes:
-      - ./data:/app/data
+      # Named volume inherits container node:node (UID 1000) ownership automatically on Linux.
+      # If you prefer a host bind mount (`./data:/app/data`), create `./data` first and run `chown 1000:1000 ./data`.
+      - nextshield_data:/app/data
     env_file:
       - path: .env
         required: false
@@ -24,7 +31,11 @@ services:
       - PORT=${PORT:-3000}
       - HOST=${HOST:-0.0.0.0}
       - NEXTSHIELD_DATA_DIR=/app/data
+      - NEXTSHIELD_ENABLE_HOST_EXEC=false
       # Set the following in .env (recommended) or export in your shell:
       # - VAULT_SECRET=<64-hex-char-secret>
       # - TRUST_PROXY=loopback
       # - PANEL_PUBLIC_URL=https://panel.example.com
+
+volumes:
+  nextshield_data:

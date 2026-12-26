@@ -86,6 +86,27 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
       });
 
       if (polledServerIds.length > 0) {
+        // Preserve existing started_at for already-active sessions across manual refresh
+        const existingSessionStarts = new Map<string, string>();
+        const placeholders = polledServerIds.map(() => '?').join(',');
+        const existingRows = db
+          .prepare(`SELECT server_id, pid, username, started_at FROM sessions WHERE server_id IN (${placeholders})`)
+          .all(...polledServerIds) as Array<{
+            server_id: number;
+            pid: number;
+            username: string;
+            started_at: string;
+          }>;
+        for (const r of existingRows) {
+          if (r.started_at) {
+            existingSessionStarts.set(`${r.server_id}-${r.pid}-${r.username}`, r.started_at);
+          }
+        }
+        for (const s of clusterSessions) {
+          const priorStart = existingSessionStarts.get(`${s.serverId}-${s.pid}-${s.username}`);
+          if (priorStart) s.startedAt = priorStart;
+        }
+
         const { kept, excess } = evaluateClusterSessionLimits(clusterSessions, maxConnByUser);
 
         await runWithConcurrency(excess, 6, async ex => {

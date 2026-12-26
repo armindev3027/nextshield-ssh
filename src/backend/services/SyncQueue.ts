@@ -1,6 +1,7 @@
 import { addSystemLog, getDb } from '../db';
 import { tryDecryptSecret } from '../crypto';
-import { BatchSyncUserSpec } from '../domain/rules';
+import { BatchSyncUserSpec, shouldUserBeLocked } from '../domain/rules';
+import { safeParseNumberArray } from '../validators';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from './NodeExecutor';
 
 export type SyncAction = 'sync_user' | 'delete_user' | 'lock_user' | 'unlock_user';
@@ -223,7 +224,7 @@ export function enqueuePoolUsersForNewServer(serverId: number): number {
   const db = getDb();
   const groups = db.prepare('SELECT id, server_ids FROM groups').all() as Array<{ id: number; server_ids: string }>;
   const matchedGroupIds = groups
-    .filter(g => (JSON.parse(g.server_ids || '[]') as number[]).includes(serverId))
+    .filter(g => safeParseNumberArray(g.server_ids).includes(serverId))
     .map(g => g.id);
 
   if (matchedGroupIds.length === 0) return 0;
@@ -362,7 +363,7 @@ async function runPendingSyncQueueOnce(
           expiresAt: user.expires_at,
           maxConnections: user.max_connections,
           quotaBytes: user.quota_bytes,
-          locked: user.status !== 'active',
+          locked: shouldUserBeLocked(user),
         });
         validJobs.push(job);
       }
@@ -406,7 +407,9 @@ async function runPendingSyncQueueOnce(
             succeeded += 1;
             continue;
           }
-          const r = await nodeExecutor.setUserLock(server, user.username, job.action === 'lock_user');
+          // Re-check effective user state on replay so a stale queued unlock never unlocks a now-disabled/expired/over-quota user
+          const effectiveLocked = job.action === 'lock_user' ? true : shouldUserBeLocked(user);
+          const r = await nodeExecutor.setUserLock(server, user.username, effectiveLocked);
           ok = r.ok;
           errText = r.stderr;
         }

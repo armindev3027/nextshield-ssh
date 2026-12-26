@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { addSystemLog, getDb, runInTransaction } from '../db';
 import { tryDecryptSecret } from '../crypto';
-import { sanitizeText } from '../validators';
+import { sanitizeText, safeParseNumberArray } from '../validators';
 import { requireAdmin } from '../middleware/auth';
-import { BatchSyncUserSpec, computeGroupServerDiff } from '../domain/rules';
+import { BatchSyncUserSpec, computeGroupServerDiff, shouldUserBeLocked } from '../domain/rules';
 import { ServerRecord } from '../services/NodeExecutor';
 import {
   executeBatchUserSyncAcrossServers,
@@ -43,7 +43,7 @@ function serializeGroup(row: any) {
     id: row.id,
     name: row.name,
     description: row.description || '',
-    serverIds: JSON.parse(row.server_ids || '[]') as number[],
+    serverIds: safeParseNumberArray(row.server_ids),
     createdAt: row.created_at,
   };
 }
@@ -106,7 +106,7 @@ router.put('/:id', requireAdmin, async (req, res) => {
     return;
   }
   const cleanDesc = description !== undefined ? sanitizeText(description, 200) : existing.description;
-  const oldIds: number[] = JSON.parse(existing.server_ids || '[]');
+  const oldIds: number[] = safeParseNumberArray(existing.server_ids);
 
   let cleanIds = oldIds;
   if (serverIds !== undefined) {
@@ -158,7 +158,7 @@ router.put('/:id', requireAdmin, async (req, res) => {
             expiresAt: u.expires_at,
             maxConnections: u.max_connections,
             quotaBytes: u.quota_bytes,
-            locked: u.status !== 'active',
+            locked: shouldUserBeLocked(u),
           },
         });
       }
@@ -193,7 +193,7 @@ router.delete('/:id', requireAdmin, async (req, res) => {
     return;
   }
 
-  const oldIds: number[] = JSON.parse(existing.server_ids || '[]');
+  const oldIds: number[] = safeParseNumberArray(existing.server_ids);
   const poolUsers = db.prepare('SELECT id, username FROM users WHERE group_id = ?').all(groupId) as any[];
 
   if (oldIds.length > 0 && poolUsers.length > 0) {

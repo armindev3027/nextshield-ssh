@@ -7,13 +7,17 @@ import type { NextFunction, Request, Response } from 'express';
 import { getConfig, resetConfigCache } from './config';
 import {
   encryptSecret,
+  generateEd25519SshKeyPair,
   getVaultKey,
   hashPasswordAsync,
+  normalizeSshPrivateKey,
   resetCryptoCache,
   sha256Hex,
   tryDecryptSecret,
   verifyPasswordAsync,
 } from './crypto';
+import crypto from 'node:crypto';
+import ssh2 from 'ssh2';
 import { getDb } from './db';
 import {
   requireAuth,
@@ -281,6 +285,26 @@ describe('crypto.ts', () => {
     assert.equal(await verifyPasswordAsync('StrongPass#2026', hash), true);
     assert.equal(await verifyPasswordAsync('WrongPass#2026', hash), false);
     assert.equal(await verifyPasswordAsync('StrongPass#2026', 'invalid-hash'), false);
+  });
+
+  it('generateEd25519SshKeyPair and normalizeSshPrivateKey produce ssh2-parseable OpenSSH Ed25519 private keys with matching public key', () => {
+    const kp = generateEd25519SshKeyPair();
+    assert.ok(kp.privateKeyPem.startsWith('-----BEGIN OPENSSH PRIVATE KEY-----'));
+    assert.ok(kp.publicKeyOpenSsh.endsWith(' nextshield-control-plane'));
+
+    const parsed = ssh2.utils.parseKey(kp.privateKeyPem);
+    assert.ok(!(parsed instanceof Error) && !Array.isArray(parsed), `Expected ssh2 to parse key: ${parsed}`);
+    assert.equal(parsed.type, 'ssh-ed25519');
+    const pubB64FromParsed = parsed.getPublicSSH().toString('base64');
+    assert.equal(kp.publicKeyOpenSsh.split(' ')[1], pubB64FromParsed);
+
+    // Also verify legacy PKCS#8 Ed25519 PEM converts cleanly for ssh2
+    const legacy = crypto.generateKeyPairSync('ed25519');
+    const pkcs8Pem = legacy.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const converted = normalizeSshPrivateKey(pkcs8Pem);
+    const parsedLegacy = ssh2.utils.parseKey(converted);
+    assert.ok(!(parsedLegacy instanceof Error) && !Array.isArray(parsedLegacy));
+    assert.equal(parsedLegacy.type, 'ssh-ed25519');
   });
 });
 

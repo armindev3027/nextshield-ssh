@@ -56,9 +56,10 @@ export function AdminLogs() {
           <Search className="w-4 h-4 text-zinc-400 absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
           <input
             type="text"
+            aria-label={t('logs.searchPlaceholder')}
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder={t('common.search')}
+            placeholder={t('logs.searchPlaceholder')}
             className="w-full h-9 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-lg ps-9 pe-3 text-sm text-zinc-900 dark:text-zinc-100"
           />
         </div>
@@ -115,7 +116,7 @@ export function AdminLogs() {
                   {log.level.toUpperCase()}
                 </span>
                 <span className="text-zinc-500 shrink-0 w-20 truncate">{log.source}</span>
-                <span className="text-zinc-200 break-all">{log.message}</span>
+                <span className="text-zinc-200 break-words whitespace-pre-wrap">{log.message}</span>
               </div>
             ))
           )}
