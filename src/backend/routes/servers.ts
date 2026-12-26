@@ -994,6 +994,40 @@ router.post('/enroll/complete', enrollLimiter, (req, res) => {
     void processPendingSyncQueue(true);
   }
 
+  // Trigger an immediate non-blocking telemetry probe so CPU/RAM/latency populate right away
+  const newlyEnrolled = db.prepare('SELECT * FROM servers WHERE id = ?').get(serverId) as unknown as ServerRecord | undefined;
+  if (newlyEnrolled) {
+    void (async () => {
+      try {
+        const metrics = await nodeExecutor.collectMetrics(newlyEnrolled);
+        if (metrics.reachable) {
+          getDb()
+            .prepare(`
+              UPDATE servers
+              SET status = 'online', cpu_usage = ?, ram_usage = ?, disk_usage = ?, uptime = ?,
+                  network_in = ?, network_out = ?, services_status = ?, latency_ms = ?,
+                  consecutive_failures = 0, last_error = '', last_checked_at = ?
+              WHERE id = ?
+            `)
+            .run(
+              metrics.cpuUsage,
+              metrics.ramUsage,
+              metrics.diskUsage,
+              metrics.uptime,
+              metrics.networkIn,
+              metrics.networkOut,
+              JSON.stringify(metrics.services),
+              metrics.latencyMs,
+              new Date().toISOString(),
+              serverId
+            );
+        }
+      } catch {
+        // Regular scheduler will retry on next tick
+      }
+    })();
+  }
+
   addSystemLog(
     'info',
     'nodes',

@@ -152,9 +152,9 @@ if [ "${ENABLE_DROPBEAR}" -eq 1 ]; then
 fi
 if [ "${ENABLE_WS}" -eq 1 ]; then
   WS_MAIN_PID="$(systemctl show -p MainPID --value nexus-ws 2>/dev/null || echo 0)"
-  WS_OWN_REGEX='nexus-ws-proxy'
+  WS_OWN_REGEX=""
   if [[ "${WS_MAIN_PID}" =~ ^[1-9][0-9]*$ ]]; then
-    WS_OWN_REGEX="pid=${WS_MAIN_PID}([^0-9]|$)"
+    WS_OWN_REGEX="pid=${WS_MAIN_PID}(,|[^0-9]|$)"
   fi
   WS_PORT="$(resolve_service_port "WebSocket-SSH" "${WS_PORT}" "${WS_OWN_REGEX}" "${RESERVED_PORTS}" 8080 8081 8880 8888)"
   RESERVED_PORTS="${RESERVED_PORTS},${WS_PORT}"
@@ -199,12 +199,25 @@ EOF
   CREATED_POLICY_RC=1
 fi
 
-apt-get update -y </dev/null
-apt-get install -y \
-  -o Dpkg::Options::="--force-confdef" \
-  -o Dpkg::Options::="--force-confold" \
-  git curl cmake build-essential gcc g++ \
-  dropbear stunnel4 fail2ban python3 python3-systemd iptables ufw openssl </dev/null
+REQUIRED_PKGS=(git curl dropbear stunnel4 fail2ban python3 python3-systemd iptables ufw openssl)
+if [ "${ENABLE_UDPGW}" -eq 1 ] && [ ! -x /usr/local/bin/badvpn-udpgw ]; then
+  REQUIRED_PKGS+=(cmake build-essential gcc g++)
+fi
+MISSING_PKGS=()
+for pkg in "${REQUIRED_PKGS[@]}"; do
+  if [ "$(dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null || true)" != "install ok installed" ]; then
+    MISSING_PKGS+=("${pkg}")
+  fi
+done
+if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
+  apt-get update -y </dev/null
+  apt-get install -y \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    "${MISSING_PKGS[@]}" </dev/null
+else
+  echo "[>] All required packages already installed — skipping apt."
+fi
 
 cleanup_policy_rc
 CREATED_POLICY_RC=0
@@ -262,8 +275,9 @@ EOF
 # Ensure SSH host keys exist for SHA-256 fingerprint pinning
 ssh-keygen -A >/dev/null 2>&1 || true
 
-# Handle Ubuntu 24.04 systemd socket activation safely using a dedicated drop-in file
-if systemctl list-unit-files | grep -q "^ssh\.socket"; then
+# Handle Ubuntu 24.04/26.04 systemd socket activation safely without pipefail/SIGPIPE
+SSH_SOCKET_LOAD="$(systemctl show -p LoadState --value ssh.socket 2>/dev/null || true)"
+if [ -n "${SSH_SOCKET_LOAD}" ] && [ "${SSH_SOCKET_LOAD}" != "not-found" ]; then
   mkdir -p /etc/systemd/system/ssh.socket.d
   if [ -f /etc/systemd/system/ssh.socket.d/override.conf ] && grep -q '^ListenStream=' /etc/systemd/system/ssh.socket.d/override.conf; then
     rm -f /etc/systemd/system/ssh.socket.d/override.conf
@@ -722,7 +736,7 @@ socket = l:TCP_NODELAY=1
 socket = r:TCP_NODELAY=1
 
 [nexus-ssh-tls]
-accept = ${STUNNEL_PORT}
+accept = 0.0.0.0:${STUNNEL_PORT}
 connect = 127.0.0.1:${SSH_PORT}
 EOF
 
@@ -876,10 +890,16 @@ apply_kernel_ratelimit() {
 }
 
 if command -v iptables >/dev/null 2>&1; then
-  # A) IPv4: Isolate nexus-vpn users from loopback, link-local, RFC1918 & panel port
+  # A) IPv4: Isolate nexus-vpn users (both primary GID and legacy supplementary group members)
   iptables -N NEXUS_ISOLATE 2>/dev/null || iptables -F NEXUS_ISOLATE
-  iptables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
-    iptables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
+  if iptables -C OUTPUT -m owner --gid-owner nexus-vpn --suppl-groups -j NEXUS_ISOLATE 2>/dev/null; then
+    iptables -D OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || true
+  elif iptables -I OUTPUT 1 -m owner --gid-owner nexus-vpn --suppl-groups -j NEXUS_ISOLATE 2>/dev/null; then
+    iptables -D OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || true
+  else
+    iptables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
+      iptables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
+  fi
 
   # Allow BadVPN UDPGW on loopback (when enabled) and strictly port 53 to configured DNS stubs/resolvers
   if [ "\${ENABLE_UDPGW}" = "1" ]; then
@@ -906,10 +926,16 @@ if command -v iptables >/dev/null 2>&1; then
 fi
 
 if command -v ip6tables >/dev/null 2>&1; then
-  # D) IPv6: Mirror NEXUS_ISOLATE to prevent IPv6 loopback/ULA/link-local/panel bypass
+  # D) IPv6: Mirror NEXUS_ISOLATE (both primary GID and legacy supplementary group members)
   ip6tables -N NEXUS_ISOLATE 2>/dev/null || ip6tables -F NEXUS_ISOLATE
-  ip6tables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
-    ip6tables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
+  if ip6tables -C OUTPUT -m owner --gid-owner nexus-vpn --suppl-groups -j NEXUS_ISOLATE 2>/dev/null; then
+    ip6tables -D OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || true
+  elif ip6tables -I OUTPUT 1 -m owner --gid-owner nexus-vpn --suppl-groups -j NEXUS_ISOLATE 2>/dev/null; then
+    ip6tables -D OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || true
+  else
+    ip6tables -C OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || \
+      ip6tables -I OUTPUT 1 -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE
+  fi
 
   allow_resolv_dns_v6
   ip6tables -A NEXUS_ISOLATE -d ::1/128 -j REJECT
@@ -1401,6 +1427,7 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 
 # Persist effective resolved ports for control-plane enrollment & panel sync
+mkdir -p /etc/nexus-panel
 cat <<EOF > /etc/nexus-panel/node-ports.env
 SSH_PORT=${SSH_PORT}
 DROPBEAR_PORT=${DROPBEAR_PORT}

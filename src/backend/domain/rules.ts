@@ -146,7 +146,7 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
     ).toString('base64');
 
     steps.push(
-      `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -G nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -aG nexus-vpn ${user}; fi`,
+      `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -g nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -g nexus-vpn ${user}; fi`,
       `chage -E ${expireFlag} ${user}`,
       u.locked
         ? `usermod -L ${user} && (pkill -9 -u ${user} || true)`

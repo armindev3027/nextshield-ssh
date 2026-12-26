@@ -143,7 +143,7 @@ test('rules: buildBatchUserSyncScript generates single atomic chpasswd script an
     },
   ]);
 
-  assert.ok(script.includes('useradd -M -s /usr/sbin/nologin -G nexus-vpn vpn_alpha'));
+  assert.ok(script.includes('useradd -M -s /usr/sbin/nologin -g nexus-vpn vpn_alpha'));
   assert.ok(script.includes('usermod -L vpn_beta'));
   assert.ok(script.includes('chage -E -1 vpn_beta'));
   assert.ok(script.includes(Buffer.from(JSON.stringify({

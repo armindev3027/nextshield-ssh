@@ -62,7 +62,8 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
       const maxConnByUser = new Map<string, number>();
       for (const u of users) {
         userMap.set(u.username, u);
-        maxConnByUser.set(u.username, Number(u.max_connections || 2));
+        const mc = u.max_connections === null || u.max_connections === undefined || u.max_connections === '' ? 2 : Number(u.max_connections);
+        maxConnByUser.set(u.username, Number.isFinite(mc) && mc >= 0 ? Math.floor(mc) : 2);
       }
 
       const polledServerIds: number[] = [];

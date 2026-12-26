@@ -729,7 +729,7 @@ class NodeExecutor {
     const script = [
       `getent group nexus-vpn >/dev/null || groupadd nexus-vpn`,
       `mkdir -p /etc/nexus-panel/limits`,
-      `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -G nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -aG nexus-vpn ${user}; fi`,
+      `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -g nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -g nexus-vpn ${user}; fi`,
       `printf '%s' '${chpasswdPayloadB64}' | base64 -d | chpasswd`,
       `chage -E ${expireFlag} ${user}`,
       lockCmd,
@@ -1216,7 +1216,7 @@ class NodeExecutor {
     if (protocol === 'stunnel') {
       if (action === 'port' && port) {
         const script = [
-          `if [ -f /etc/stunnel/stunnel.conf ]; then sed -i 's/^accept = .*/accept = ${port}/' /etc/stunnel/stunnel.conf; fi`,
+          `if [ -f /etc/stunnel/stunnel.conf ]; then sed -i 's/^accept = .*/accept = 0.0.0.0:${port}/' /etc/stunnel/stunnel.conf; fi`,
           `systemctl restart stunnel4`,
           `if command -v ufw >/dev/null 2>&1; then ufw allow ${port}/tcp || true; fi`,
         ].join(' && ');

@@ -85,6 +85,12 @@ load_env() {
   fi
 }
 
+unit_exists() {
+  local load_state
+  load_state="$(systemctl show -p LoadState --value "$1" 2>/dev/null || true)"
+  [ -n "${load_state}" ] && [ "${load_state}" != "not-found" ]
+}
+
 svc_badge() {
   local svc="$1"
   if systemctl is-active --quiet "${svc}" 2>/dev/null; then
@@ -107,7 +113,7 @@ cmd_status() {
 
   echo -e "${BOLD}=== NextShield SSH System Status ===${NC}"
   printf "  %-16s : %b (Port %s)\n" "nexus-panel" "$(svc_badge nexus-panel)" "${PANEL_PORT}"
-  if systemctl list-unit-files 2>/dev/null | grep -q '^caddy.service'; then
+  if unit_exists caddy.service; then
     printf "  %-16s : %b\n" "caddy (HTTPS)" "$(svc_badge caddy)"
   fi
   echo -e "${BOLD}--- Local Node Tunnel Services ---${NC}"
@@ -273,8 +279,8 @@ cmd_doctor() {
     fi
   fi
 
-  for svc in nexus-panel nexus-firewall badvpn nexus-ws stunnel4 fail2ban nexus-agent; do
-    if systemctl list-unit-files 2>/dev/null | grep -q "^${svc}.service"; then
+  for svc in nexus-panel nexus-firewall dropbear badvpn nexus-ws stunnel4 fail2ban nexus-agent; do
+    if unit_exists "${svc}.service"; then
       if ! systemctl is-enabled --quiet "${svc}" 2>/dev/null; then
         echo -e "  [${YELLOW}SKIP${NC}] Service ${svc} is disabled"
         continue
@@ -389,6 +395,7 @@ cmd_reset_admin() {
 cleanup_firewall_chains() {
   for bin in iptables ip6tables; do
     command -v "${bin}" >/dev/null 2>&1 || continue
+    "${bin}" -D OUTPUT -m owner --gid-owner nexus-vpn --suppl-groups -j NEXUS_ISOLATE 2>/dev/null || true
     "${bin}" -D OUTPUT -m owner --gid-owner nexus-vpn -j NEXUS_ISOLATE 2>/dev/null || true
     "${bin}" -D OUTPUT -j NEXUS_QUOTA 2>/dev/null || true
     "${bin}" -D INPUT -j NEXUS_RATELIMIT 2>/dev/null || true
@@ -739,7 +746,9 @@ if [ ! -d "${INSTALL_DIR}/.git" ]; then
   fi
 elif [ -z "$(git -C "${INSTALL_DIR}" status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
   echo "[>] Syncing existing checkout in ${INSTALL_DIR}..."
-  git -C "${INSTALL_DIR}" pull --ff-only || true
+  if ! git -C "${INSTALL_DIR}" pull --ff-only; then
+    echo "[WARN] Could not fast-forward ${INSTALL_DIR}; continuing with existing checkout." >&2
+  fi
 fi
 
 mkdir -p "${INSTALL_DIR}/data" "${INSTALL_DIR}/backups"
