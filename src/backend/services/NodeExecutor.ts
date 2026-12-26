@@ -1133,8 +1133,8 @@ class NodeExecutor {
         const script = [
           `mkdir -p /etc/ssh/sshd_config.d /etc/systemd/system/ssh.socket.d`,
           `printf '%s' '${sshdConfB64}' | base64 -d > /etc/ssh/sshd_config.d/99-nexus.conf`,
-          `rm -f /etc/systemd/system/ssh.socket.d/override.conf`,
-          `printf '[Socket]\\nListenStream=\\nListenStream=%d\\n' ${port} > /etc/systemd/system/ssh.socket.d/99-nextshield.conf`,
+          `rm -f /etc/systemd/system/ssh.socket.d/override.conf /etc/systemd/system/ssh.socket.d/99-nextshield.conf`,
+          `if [ -d /proc/sys/net/ipv6 ]; then printf '# Managed by NextShield SSH\\n[Socket]\\nListenStream=\\nListenStream=0.0.0.0:%d\\nListenStream=[::]:%d\\n' ${port} ${port} > /etc/systemd/system/ssh.socket.d/zz-nextshield.conf; else printf '# Managed by NextShield SSH\\n[Socket]\\nListenStream=\\nListenStream=0.0.0.0:%d\\n' ${port} > /etc/systemd/system/ssh.socket.d/zz-nextshield.conf; fi`,
           `sshd -t`,
           `if [ -f /etc/systemd/system/nexus-ws.service ]; then sed -i -E "s/--target (127\\.0\\.0\\.1:)?[0-9]+/--target ${port}/g" /etc/systemd/system/nexus-ws.service; fi`,
           `if [ -f /etc/stunnel/stunnel.conf ]; then sed -i 's/^connect = 127\\.0\\.0\\.1:.*/connect = 127.0.0.1:${port}/' /etc/stunnel/stunnel.conf; fi`,

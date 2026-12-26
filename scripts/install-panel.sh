@@ -465,7 +465,7 @@ cmd_uninstall() {
   if [ "${revert_ssh}" = "yes" ]; then
     [ -f /etc/ssh/sshd_config.d/99-nexus.conf ] && cp -a /etc/ssh/sshd_config.d/99-nexus.conf "${backup_root}/" 2>/dev/null || true
     rm -f /etc/ssh/sshd_config.d/99-nexus.conf
-    rm -f /etc/systemd/system/ssh.socket.d/99-nextshield.conf
+    rm -f /etc/systemd/system/ssh.socket.d/99-nextshield.conf /etc/systemd/system/ssh.socket.d/zz-nextshield.conf
     if [ -f /etc/systemd/system/ssh.socket.d/override.conf ] && grep -q '^ListenStream=' /etc/systemd/system/ssh.socket.d/override.conf; then
       rm -f /etc/systemd/system/ssh.socket.d/override.conf
     fi

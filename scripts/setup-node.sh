@@ -276,18 +276,31 @@ EOF
 ssh-keygen -A >/dev/null 2>&1 || true
 
 # Handle Ubuntu 24.04/26.04 systemd socket activation safely without pipefail/SIGPIPE
+# Use zz-nextshield.conf (sorts after generator addresses.conf) and explicit 0.0.0.0 + [::]
+# because Ubuntu ssh.socket sets BindIPv6Only=ipv6-only (bare ListenStream=PORT drops IPv4!).
 SSH_SOCKET_LOAD="$(systemctl show -p LoadState --value ssh.socket 2>/dev/null || true)"
 if [ -n "${SSH_SOCKET_LOAD}" ] && [ "${SSH_SOCKET_LOAD}" != "not-found" ]; then
   mkdir -p /etc/systemd/system/ssh.socket.d
   if [ -f /etc/systemd/system/ssh.socket.d/override.conf ] && grep -q '^ListenStream=' /etc/systemd/system/ssh.socket.d/override.conf; then
     rm -f /etc/systemd/system/ssh.socket.d/override.conf
   fi
-  cat <<EOF > /etc/systemd/system/ssh.socket.d/99-nextshield.conf
+  rm -f /etc/systemd/system/ssh.socket.d/99-nextshield.conf
+  if [ -d /proc/sys/net/ipv6 ]; then
+    cat <<EOF > /etc/systemd/system/ssh.socket.d/zz-nextshield.conf
 # Managed by NextShield SSH
 [Socket]
 ListenStream=
-ListenStream=${SSH_PORT}
+ListenStream=0.0.0.0:${SSH_PORT}
+ListenStream=[::]:${SSH_PORT}
 EOF
+  else
+    cat <<EOF > /etc/systemd/system/ssh.socket.d/zz-nextshield.conf
+# Managed by NextShield SSH
+[Socket]
+ListenStream=
+ListenStream=0.0.0.0:${SSH_PORT}
+EOF
+  fi
 fi
 
 # Validate sshd configuration before restarting to prevent lockout
