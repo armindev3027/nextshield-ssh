@@ -1171,8 +1171,9 @@ User=root
 WantedBy=multi-user.target
 EOF
 
-# 10. Install interactive & subcommand 'nextshield-node' CLI (+ legacy 'nexus-node' symlink)
-cat <<'NODECLIEOF' > /usr/local/bin/nextshield-node
+# 10. Install interactive & subcommand 'nextshield-node' CLI (+ legacy 'nexus-node' symlink) atomically
+TMP_NODE_CLI="$(mktemp /usr/local/bin/.nextshield-node.tmp.XXXXXX)"
+cat <<'NODECLIEOF' > "${TMP_NODE_CLI}"
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -1381,7 +1382,8 @@ case "${1:-}" in
   *) echo "Unknown command: $1"; show_help; exit 1 ;;
 esac
 NODECLIEOF
-chmod +x /usr/local/bin/nextshield-node
+chmod 755 "${TMP_NODE_CLI}"
+mv -f "${TMP_NODE_CLI}" /usr/local/bin/nextshield-node
 ln -sf /usr/local/bin/nextshield-node /usr/local/bin/nexus-node
 
 # Enable & start core services; honor protocol enable flags for optional tunnel daemons

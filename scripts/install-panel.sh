@@ -50,7 +50,9 @@ REQ_STUNNEL_PORT="${NEXTSHIELD_STUNNEL_PORT:-${NEXUS_STUNNEL_PORT:-}}"
 REQ_UDPGW_PORT="${NEXTSHIELD_UDPGW_PORT:-${NEXUS_UDPGW_PORT:-}}"
 
 install_cli() {
-  cat <<'CLIEOF' > /usr/local/bin/nextshield
+  local tmp_cli
+  tmp_cli="$(mktemp /usr/local/bin/.nextshield.tmp.XXXXXX)"
+  cat <<'CLIEOF' > "${tmp_cli}"
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -178,7 +180,7 @@ cmd_backup() {
   ts="$(date +%Y%m%d-%H%M%S)"
   out="${BACKUP_DIR}/nextshield-db-${ts}.sqlite"
   if [ -f "${DB_FILE}" ]; then
-    sqlite3 "${DB_FILE}" "PRAGMA busy_timeout=5000; .backup '${out}'" 2>/dev/null || sqlite3 "${DB_FILE}" ".backup '${out}'"
+    sqlite3 "${DB_FILE}" "PRAGMA busy_timeout=5000; .backup '${out}'" >/dev/null 2>&1 || sqlite3 "${DB_FILE}" ".backup '${out}'" >/dev/null
     chmod 600 "${out}"
     # Retain latest 14 backups automatically
     ls -1t "${BACKUP_DIR}"/nextshield-db-*.sqlite "${BACKUP_DIR}"/nexus-db-*.sqlite 2>/dev/null | tail -n +15 | xargs -r rm -f
@@ -605,7 +607,8 @@ case "${1:-}" in
   *) echo "Unknown command: $1"; show_help; exit 1 ;;
 esac
 CLIEOF
-  chmod +x /usr/local/bin/nextshield
+  chmod 755 "${tmp_cli}"
+  mv -f "${tmp_cli}" /usr/local/bin/nextshield
   ln -sf /usr/local/bin/nextshield /usr/local/bin/nexus
 }
 
