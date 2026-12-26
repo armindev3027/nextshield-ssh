@@ -50,7 +50,7 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
   };
 
   return (
-    <header className="h-14 px-4 md:px-6 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md flex items-center justify-between gap-4 sticky top-0 z-20 shrink-0">
+    <header className="h-14 px-3 sm:px-4 md:px-6 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-md flex items-center justify-between gap-2 sticky top-0 z-20 shrink-0">
       <div className="flex items-center gap-3 min-w-0">
         {onMenuClick && (
           <button
@@ -73,13 +73,13 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
         </nav>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1 sm:gap-2 shrink-0">
         {onOpenCommandPalette && !isClient && (
           <button
             type="button"
             onClick={onOpenCommandPalette}
             aria-label={t('cmd.trigger')}
-            className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors inline-flex items-center gap-2 text-xs whitespace-nowrap shrink-0"
+            className="h-10 px-2 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors inline-flex items-center gap-2 text-xs whitespace-nowrap shrink-0"
           >
             <Search className="w-3.5 h-3.5" />
             <span className="hidden md:inline">{t('cmd.trigger')}</span>
@@ -96,7 +96,7 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
           type="button"
           onClick={handleRefresh}
           disabled={dataLoading}
-          className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+          className="h-10 px-2 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
           title={t('common.refresh')}
           aria-label={t('common.refresh')}
         >
@@ -107,7 +107,7 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
         <button
           type="button"
           onClick={toggleTheme}
-          className="h-9 w-9 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center shrink-0"
+          className="h-10 w-10 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-zinc-50 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center shrink-0"
           title={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
           aria-label={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
         >
@@ -118,7 +118,7 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
           type="button"
           onClick={() => setLang(lang === 'en' ? 'fa' : 'en')}
           aria-label={t('common.switchLanguage')}
-          className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+          className="h-10 px-2 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
         >
           <Globe className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
           <span>{lang === 'en' ? 'فارسی' : 'EN'}</span>
@@ -128,7 +128,8 @@ export function Header({ onMenuClick, onOpenCommandPalette, showLogout, isClient
           <button
             type="button"
             onClick={handleLogout}
-            className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+            aria-label={t('nav.logout')}
+            className="h-10 px-2 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">{t('nav.logout')}</span>

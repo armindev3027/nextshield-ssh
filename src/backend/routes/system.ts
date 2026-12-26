@@ -441,6 +441,16 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
         insAnn.run(a.title, a.message, a.type, a.group_id, a.created_at);
       }
 
+      // Do not re-charge historical node counters after restoring account totals.
+      db.exec(`
+        INSERT OR IGNORE INTO usage_checkpoints (server_id,user_id,source,boot,bytes)
+        SELECT srv.id, u.id, sources.source, 'baseline', 0 FROM users u
+        JOIN groups g ON g.id=u.group_id
+        JOIN json_each(g.server_ids) ids
+        JOIN servers srv ON srv.id=ids.value
+        CROSS JOIN (SELECT 'rx' AS source UNION ALL SELECT 'tx4' UNION ALL SELECT 'tx6') sources
+      `);
+
       const upsertSet = db.prepare(
         'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
       );

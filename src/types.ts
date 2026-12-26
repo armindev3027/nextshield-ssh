@@ -159,7 +159,14 @@ export interface SubscriptionPlan {
   createdAt?: string;
 }
 
-export interface VpnUser {
+export interface AccountActivity {
+  activeSessions?: number;
+  connections?: { serverName: string; protocol: string; startedAt: string; clientIp: string | null }[];
+  sessionsIncomplete?: boolean;
+  trafficIncomplete?: boolean;
+}
+
+export interface VpnUser extends AccountActivity {
   id: number;
   username: string;
   name: string;
@@ -180,7 +187,6 @@ export interface VpnUser {
   note: string;
   subToken: string;
   subEnabled?: boolean;
-  activeSessions?: number;
   createdAt?: string;
 }
 
@@ -304,6 +310,8 @@ export interface PublicSubscriptionPayload {
   firstConnectedAt: string | null;
   maxConnections: number;
   activeSessions: number;
+  sessionsIncomplete?: boolean;
+  trafficIncomplete?: boolean;
   announcements: Array<{
     id: number;
     title: string;

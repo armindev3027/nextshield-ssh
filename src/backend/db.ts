@@ -165,6 +165,15 @@ export function getDb(): DatabaseSync {
       FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE SET NULL
     );
 
+    CREATE TABLE IF NOT EXISTS usage_checkpoints (
+      server_id INTEGER NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      source TEXT NOT NULL,
+      boot TEXT NOT NULL,
+      bytes INTEGER NOT NULL,
+      PRIMARY KEY (server_id, user_id, source)
+    );
+
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       user_id INTEGER,
@@ -255,6 +264,8 @@ export function getDb(): DatabaseSync {
     ['latency_ms', 'INTEGER NOT NULL DEFAULT 0'],
     ['os_info', "TEXT NOT NULL DEFAULT ''"],
     ['cooldown_until', 'TEXT'],
+    ['traffic_checked_at', 'TEXT'],
+    ['sessions_checked_at', 'TEXT'],
   ];
   for (const [col, def] of serverColumnMigrations) {
     if (!tableHasColumn(dbInstance, 'servers', col)) {

@@ -1,3 +1,4 @@
+import { clientActivity } from '../services/ClientActivity';
 import { Router } from 'express';
 import {
   addSystemLog,
@@ -157,9 +158,7 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
   }
 
   const settings = getAllSettings();
-  const activeSessions = (
-    db.prepare('SELECT COUNT(*) as cnt FROM sessions WHERE user_id = ?').get(user.id) as { cnt: number }
-  ).cnt;
+  const { activeSessions, sessionsIncomplete, trafficIncomplete } = clientActivity(user.id, servers.map(s => s.id));
   const announcements = db
     .prepare("SELECT id, title, message, type, created_at FROM announcements WHERE group_id = 'all' OR group_id = ? ORDER BY id DESC LIMIT 5")
     .all(String(user.group_id ?? '')) as any[];
@@ -180,7 +179,7 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
     expiresAt: user.expires_at,
     firstConnectedAt: user.first_connected_at,
     maxConnections: user.max_connections,
-    activeSessions,
+    activeSessions, sessionsIncomplete, trafficIncomplete,
     announcements: announcements.map(a => ({
       id: a.id,
       title: a.title,

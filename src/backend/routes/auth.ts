@@ -1,3 +1,4 @@
+import { clientActivity } from '../services/ClientActivity';
 import { Router } from 'express';
 import { addSystemLog, getAllSettings, getDb, getPublicBranding, runInTransaction } from '../db';
 import {
@@ -245,6 +246,24 @@ router.post('/logout-all', requireAdmin, (req, res) => {
   res.json({ success: true, revoked: result.changes });
 });
 
+router.get('/client/activity', requireAuth, (req, res) => {
+  if (req.auth?.role !== 'client') {
+    res.status(403).json({ error: 'Client account access required.' });
+    return;
+  }
+  const client = getDb().prepare(`SELECT u.*, g.server_ids FROM users u
+    LEFT JOIN groups g ON g.id=u.group_id WHERE u.id=?`).get(req.auth.subjectId) as any;
+  if (!client) {
+    res.status(404).json({ error: 'Client account not found.' });
+    return;
+  }
+  const status = computeEffectiveUserStatus(client);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ id: client.id, status, usedBytes: client.used_bytes, quotaBytes: client.quota_bytes,
+    expiresAt: client.expires_at, firstConnectedAt: client.first_connected_at,
+    ...clientActivity(client.id, status === 'active' ? safeParseNumberArray(client.server_ids) : []) });
+});
+
 // Returns current authenticated user profile (plus full portal snapshot for clients)
 router.get('/me', requireAuth, (req, res) => {
   const auth = req.auth!;
@@ -334,6 +353,7 @@ router.get('/me', requireAuth, (req, res) => {
       groupName: group?.name || null,
       quotaBytes: client.quota_bytes,
       usedBytes: client.used_bytes,
+      ...clientActivity(client.id, effectiveStatus === 'active' ? serverIds : []),
       expiryMode: client.expiry_mode,
       expiryDays: client.expiry_days,
       expiresAt: client.expires_at,

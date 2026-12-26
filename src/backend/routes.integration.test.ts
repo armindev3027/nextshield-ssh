@@ -1,3 +1,4 @@
+import { recordTraffic } from './services/Traffic';
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -641,6 +642,12 @@ test('12. Unlimited expiry/devices lifecycle, client portal privacy, and backup 
   const clientToken = (await readJson(clientLogin))?.token;
   assert.ok(clientToken);
 
+  const observed = new Date().toISOString();
+  db.prepare('UPDATE servers SET sessions_checked_at=?, traffic_checked_at=? WHERE id=1').run(observed, observed);
+  const addSession = db.prepare('INSERT INTO sessions (id,user_id,username,server_id,client_ip,pid,protocol,started_at) VALUES (?,?,?,1,?,?,?,?)');
+  addSession.run('test-vip', vipUser.id, 'vip_unlim', '2001:db8::123', 4321, 'openssh', observed);
+  addSession.run('test-proxy', vipUser.id, 'vip_unlim', '127.0.0.1', 4322, 'dropbear', observed);
+  addSession.run('test-other', null, 'other', '192.0.2.91', 4323, 'openssh', observed);
   const meRes = await fetch(`${baseUrl}/api/auth/me`, {
     headers: { Authorization: `Bearer ${clientToken}` },
   });
@@ -648,6 +655,21 @@ test('12. Unlimited expiry/devices lifecycle, client portal privacy, and backup 
   const meBody = await meRes.json();
   assert.equal(meBody.user.expiryMode, 'unlimited');
   assert.equal(meBody.user.maxConnections, 0);
+  assert.equal(meBody.user.activeSessions, 2);
+  assert.deepEqual(meBody.user.connections.map((item: any) => item.clientIp).sort(), ['2001:db8::123', null]);
+  assert.equal('pid' in meBody.user.connections[0], false);
+  const activity = async () => (await fetch(baseUrl + '/api/auth/client/activity', {
+    headers: { Authorization: 'Bearer ' + clientToken },
+  })).json();
+  const fresh = await activity();
+  assert.equal(fresh.sessionsIncomplete, false);
+  assert.equal(fresh.connections.length, 2);
+  assert.equal('tunnelPassword' in fresh, false);
+  db.prepare("UPDATE servers SET sessions_checked_at=NULL WHERE id=1").run();
+  const stale = await activity();
+  assert.equal(stale.sessionsIncomplete, true);
+  assert.deepEqual(stale.connections, []);
+  db.prepare("DELETE FROM sessions WHERE id IN ('test-vip','test-proxy','test-other')").run();
   assert.equal('note' in meBody.user, false);
   assert.ok(Array.isArray(meBody.servers));
   if (meBody.servers.length > 0) {
@@ -820,4 +842,29 @@ test('13. Client login fix (case-insensitive & admin collision prevention), clie
   // Delete created plan cleanly
   const delPlanRes = await api(`/api/plans/${goldPlan.id}`, { method: 'DELETE' });
   assert.equal(delPlanRes.status, 200);
+});
+
+test('Usage combines independent counters, ignores duplicate polls and rolls back invalid samples', () => {
+  const db = getDb();
+  const user = db.prepare('SELECT id, username, used_bytes FROM users LIMIT 1').get()!;
+  const name = String(user.username);
+  const usage = () => Number(db.prepare('SELECT used_bytes FROM users WHERE id=?').get(user.id)!.used_bytes) - Number(user.used_bytes);
+  const sample = {boot: 'first', counters: {rx: {[name]: 1000}, tx4: {[name]: 22}, tx6: {[name]: 8}}, errors: []};
+  db.prepare("INSERT OR REPLACE INTO usage_checkpoints(server_id,user_id,source,boot,bytes) VALUES (1,?,'rx','baseline',0)").run(user.id);
+  recordTraffic(1, {boot:'old', counters:{rx:{[name]:999999}}, errors:[]});
+  assert.equal(usage(), 0, 'backup totals must not be re-charged');
+  recordTraffic(1, {boot:'old', counters:{rx:{[name]:999999}}, errors:[]});
+  assert.equal(usage(), 0);
+  db.prepare('DELETE FROM usage_checkpoints WHERE server_id=1 AND user_id=?').run(user.id);
+  recordTraffic(1, sample);
+  recordTraffic(1, sample);
+  assert.equal(usage(), 1030);
+  recordTraffic(1, { ...sample, counters: {tx4: {[name]: 30}}, errors: ['rx unavailable'] });
+  assert.equal(usage(), 1038);
+  assert.throws(() => recordTraffic(1, {...sample, counters:{rx:{[name]:2000}, tx6:{[name]: -1}}}));
+  assert.equal(usage(), 1038);
+  recordTraffic(1, {...sample, counters:{rx:{[name]:2000}, tx6:{[name]: 2}}});
+  assert.equal(usage(), 2040);
+  recordTraffic(1, {...sample, boot:'second'});
+  assert.equal(usage(), 3070);
 });

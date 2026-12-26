@@ -3,6 +3,8 @@ import { useNavigate } from 'react-router-dom';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
+import { Select } from '../../components/ui/Select';
+import { FleetGuide } from '../../components/FleetGuide';
 import { Card, ProgressBar } from '../../components/ui/Card';
 import { formatBytes, formatDate } from '../../lib/format';
 import {
@@ -29,7 +31,7 @@ import {
 
 export function AdminDashboard() {
   const { t, lang } = useLanguage();
-  const { overview, servers, settings, exportBackup } = useApp();
+  const { overview, servers, groups, settings, exportBackup } = useApp();
   const { notify } = useToast();
   const navigate = useNavigate();
   const accentColor = settings.primaryColor || '#10b981';
@@ -50,14 +52,15 @@ export function AdminDashboard() {
     }
   };
 
-  const primaryServer = servers[0];
+  const [serverId, setServerId] = React.useState<number | null>(null);
+  const primaryServer = servers.find(s => s.id === serverId) ?? servers.find(s => s.status === 'online') ?? servers[0];
   const chartData = primaryServer?.statsHistory?.length ? primaryServer.statsHistory : [];
 
   const kpis = [
     {
       label: t('dashboard.totalServers'),
       value: overview ? `${overview.onlineServers} / ${overview.totalServers}` : `${servers.length}`,
-      sub: t('dashboard.onlineCount'),
+      sub: lang === 'fa' ? 'از کل سرورها' : 'of all servers',
       icon: Server,
     },
     {
@@ -87,7 +90,7 @@ export function AdminDashboard() {
     <div className="space-y-6">
       {overview && !overview.hostExecutionEnabled && (
         <div className="flex items-start gap-3 px-4 py-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 text-xs text-zinc-600 dark:text-zinc-400">
-          <Info className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+          <Info className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-0.5" />
           <span className="leading-relaxed">{t('dashboard.sandboxNotice')}</span>
         </div>
       )}
@@ -123,23 +126,25 @@ export function AdminDashboard() {
         </div>
       )}
 
+      {overview && <FleetGuide />}
+
       {/* Top KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {kpis.map((item, idx) => {
           const Icon = item.icon;
           return (
-            <Card key={idx} className="p-5 flex items-start justify-between gap-4">
+            <Card key={idx} className="p-3 sm:p-5 flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{item.label}</p>
                 <p
                   dir="ltr"
-                  className="text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50 mt-2 font-mono tabular-nums inline-block"
+                  className="text-lg sm:text-2xl font-bold tracking-tight text-zinc-950 dark:text-zinc-50 mt-2 tabular-nums inline-block"
                 >
                   {item.value}
                 </p>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">{item.sub}</p>
               </div>
-              <div className="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-300 shrink-0">
+              <div className="hidden sm:block p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-600 dark:text-zinc-300 shrink-0">
                 <Icon className="w-4 h-4" />
               </div>
             </Card>
@@ -148,11 +153,11 @@ export function AdminDashboard() {
       </div>
 
       {/* Quick Action Bar */}
-      <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-2.5">
         <button
           type="button"
           onClick={() => navigate('/admin/clients?action=new')}
-          className="h-9.5 sm:h-9 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
+          className="h-9.5 sm:h-9 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
         >
           <UserPlus className="w-4 h-4 shrink-0" />
           <span>{t('dashboard.newUser')}</span>
@@ -184,20 +189,24 @@ export function AdminDashboard() {
       </div>
 
       {/* Main Split: Telemetry + Node Health */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-        <Card className="lg:col-span-7 flex flex-col">
-          <div className="flex items-center justify-between gap-4 pb-4 border-b border-zinc-200 dark:border-zinc-800">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        <Card className="lg:col-span-7 min-w-0 flex flex-col">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-zinc-200 dark:border-zinc-800">
             <div>
               <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                 {t('dashboard.nodeHealth')}
               </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5 font-mono">
-                {primaryServer ? `${primaryServer.name} · ${primaryServer.ip}` : '—'}
-              </p>
+              {primaryServer && (
+                <Select aria-label={lang === 'fa' ? 'سرور نمودار' : 'Chart server'}
+                  wrapperClassName="mt-2 w-48 max-w-full" className="h-10" value={primaryServer.id}
+                  onChange={e => setServerId(Number(e.target.value))}>
+                  {servers.map(s => <option key={s.id} value={s.id}>{s.name} · {s.status === 'online' ? t('common.online') : t('common.offline')}</option>)}
+                </Select>
+              )}
             </div>
             {primaryServer && (
               <div className="flex items-center gap-4 text-xs font-mono tabular-nums">
-                <span className="text-emerald-600 dark:text-emerald-400">
+                <span className="text-emerald-700 dark:text-emerald-400">
                   CPU {primaryServer.cpuUsage.toFixed(1)}%
                 </span>
                 <span className="text-blue-600 dark:text-blue-400">
@@ -218,7 +227,7 @@ export function AdminDashboard() {
                 <button
                   type="button"
                   onClick={() => navigate('/admin/servers?action=new')}
-                  className="h-8.5 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  className="h-8.5 px-3.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium inline-flex items-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>{t('dashboard.addNode')}</span>
@@ -269,12 +278,12 @@ export function AdminDashboard() {
             <button
               type="button"
               onClick={() => navigate('/admin/servers')}
-              className="text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:underline"
+              className="text-xs font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
             >
               {lang === 'fa' ? 'مدیریت همه' : 'Manage all'}
             </button>
           </div>
-          <div className="divide-y divide-zinc-200 dark:divide-zinc-800 mt-1 flex-1">
+          <div className="divide-y divide-zinc-200 dark:divide-zinc-800 mt-1 max-h-80 overflow-y-auto pe-1">
             {servers.length === 0 ? (
               <div className="py-12 text-center space-y-2.5">
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -290,20 +299,27 @@ export function AdminDashboard() {
                 </button>
               </div>
             ) : (
-              servers.slice(0, 4).map(srv => (
+              servers.map(srv => (
               <div key={srv.id} className="py-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-sm">
                   <div className="min-w-0">
-                    <p className="font-medium text-zinc-900 dark:text-zinc-100 truncate">{srv.name}</p>
-                    <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
-                      {srv.ip} · {srv.mode === 'local' ? 'Local' : 'SSH'}
+                    <button type="button" onClick={() => setServerId(srv.id)}
+                      aria-pressed={srv.id === primaryServer?.id}
+                      className="block max-w-full truncate text-start font-semibold hover:underline aria-pressed:text-emerald-700 dark:aria-pressed:text-emerald-300">
+                      {srv.name}
+                    </button>
+                    <p className="mt-1 text-xs text-zinc-600 dark:text-zinc-400 break-words">
+                      <bdi dir="ltr">{srv.ip}</bdi> · {groups.filter(g => g.serverIds.includes(srv.id)).map(g => g.name).join('، ') || (lang === 'fa' ? 'بدون گروه' : 'No group')}
+                    </p>
+                    <p dir="ltr" className="mt-1 text-xs text-zinc-500 dark:text-zinc-400" style={{ textAlign: lang === 'fa' ? 'right' : 'left' }}>
+                      {['SSH', srv.enableDropbear && 'Dropbear', srv.enableWs && 'WS', srv.enableStunnel && 'TLS', srv.enableUdpGw && 'UDPGW'].filter(Boolean).join(' · ')}
                     </p>
                   </div>
                   <span
                     className={`text-xs font-medium shrink-0 ${
                       srv.status === 'online'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-rose-600 dark:text-rose-400'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-rose-700 dark:text-rose-400'
                     }`}
                   >
                     {srv.status === 'online' ? t('common.online') : t('common.offline')}
@@ -342,7 +358,7 @@ export function AdminDashboard() {
                     <span className="font-medium text-zinc-900 dark:text-zinc-100">{u.name}</span>
                     <span className="text-xs font-mono text-zinc-500 ms-2">{u.username}</span>
                   </div>
-                  <span className="text-xs font-medium tabular-nums text-amber-600 dark:text-amber-400">
+                  <span className="text-xs font-medium tabular-nums text-amber-800 dark:text-amber-400">
                     {formatDate(u.expiresAt, lang)}
                   </span>
                 </div>
@@ -370,7 +386,7 @@ export function AdminDashboard() {
                     <span className="font-medium text-zinc-900 dark:text-zinc-100">{u.name}</span>
                     <span className="text-xs font-mono text-zinc-500 ms-2">{u.username}</span>
                   </div>
-                  <span className="text-xs font-mono tabular-nums text-rose-600 dark:text-rose-400">
+                  <span className="text-xs font-mono tabular-nums text-rose-700 dark:text-rose-400">
                     {formatBytes(u.usedBytes)} / {formatBytes(u.quotaBytes)}
                   </span>
                 </div>

@@ -489,6 +489,7 @@ cmd_uninstall() {
   systemctl restart fail2ban 2>/dev/null || true
   rm -f /etc/sysctl.d/99-nexus-bbr.conf
 
+  nft delete table inet nextshield_rx 2>/dev/null || true
   # Clean NEXUS_ISOLATE / NEXUS_QUOTA / NEXUS_RATELIMIT chains
   cleanup_firewall_chains
 

@@ -1,3 +1,4 @@
+import { recordTraffic } from './Traffic';
 import { addSystemLog, getDb } from '../db';
 import { ClusterSessionItem, evaluateClusterSessionLimits } from '../domain/rules';
 import { safeParseJsonArray, safeParseNumberArray } from '../validators';
@@ -7,6 +8,8 @@ import { executeUserSyncAcrossServers, processPendingSyncQueue } from './SyncQue
 let timer: NodeJS.Timeout | null = null;
 let initialTimer: NodeJS.Timeout | null = null;
 let tickInFlight = false;
+let nextMetricsAt = 0;
+const trafficWarnings = new Set<number>();
 
 const MAX_FLEET_CONCURRENCY = 6;
 
@@ -35,7 +38,6 @@ async function runHousekeepingTick(): Promise<void> {
     for (const s of servers) serverMap.set(s.id, s);
 
     // 2. Collect real iptables traffic bytes & active sessions across all nodes first
-    const incUsageStmt = db.prepare('UPDATE users SET used_bytes = used_bytes + ? WHERE username = ?');
     const allUsers = db
       .prepare('SELECT id, username, expiry_mode, expiry_days, first_connected_at, max_connections FROM users')
       .all() as any[];
@@ -63,13 +65,21 @@ async function runHousekeepingTick(): Promise<void> {
       if (srv.mode === 'local' && !nodeExecutor.isHostExecutionEnabled()) return;
 
       try {
-        const trafficRes = await nodeExecutor.collectUserTrafficDeltas(srv);
-        if (!trafficRes.sandbox && trafficRes.ok !== false) {
-          for (const [uname, bytes] of Object.entries(trafficRes.deltas)) {
-            incUsageStmt.run(bytes, uname);
-          }
+        const sample = await nodeExecutor.collectUserTraffic(srv);
+        if (sample) {
+          recordTraffic(srv.id, sample);
+          if (sample.errors.length) throw Error(sample.errors.join(' | '));
+          trafficWarnings.delete(srv.id);
         }
+      } catch (err) {
+        console.error('[Scheduler] Traffic poll incomplete on server', srv.id, err);
+        if (!trafficWarnings.has(srv.id)) {
+          addSystemLog('warn', 'traffic', 'Incomplete usage counters on ' + srv.name + '. Check nftables and NEXUS_QUOTA.');
+          trafficWarnings.add(srv.id);
+        }
+      }
 
+      try {
         const sessRes = await nodeExecutor.readLiveSessions(srv);
         if (!sessRes.sandbox && sessRes.ok !== false) {
           polledSessionServers.add(srv.id);
@@ -132,6 +142,7 @@ async function runHousekeepingTick(): Promise<void> {
       const delSess = db.prepare('DELETE FROM sessions WHERE server_id = ?');
       for (const srvId of polledSessionServers) {
         delSess.run(srvId);
+        db.prepare('UPDATE servers SET sessions_checked_at = ? WHERE id = ?').run(nowIso, srvId);
       }
 
       const insSess = db.prepare(`
@@ -186,6 +197,10 @@ async function runHousekeepingTick(): Promise<void> {
       });
       addSystemLog('warn', 'scheduler', `User '${u.username}' automatically suspended (quota reached).`);
     }
+
+    // Refresh session and usage snapshots more often than fleet telemetry.
+    if (nowMs < nextMetricsAt) return;
+    nextMetricsAt = nowMs + 60_000;
 
     // 4. Collect rolling metrics & drive per-node circuit breakers in parallel (max 6 nodes at once)
     const label = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
@@ -274,13 +289,14 @@ async function runHousekeepingTick(): Promise<void> {
 
 export function startScheduler(): void {
   if (timer) return;
+  nextMetricsAt = 0;
   initialTimer = setTimeout(() => {
     initialTimer = null;
     void runHousekeepingTick();
   }, 1500);
   timer = setInterval(() => {
     void runHousekeepingTick();
-  }, 60 * 1000);
+  }, 20_000);
 }
 
 export function stopScheduler(): void {

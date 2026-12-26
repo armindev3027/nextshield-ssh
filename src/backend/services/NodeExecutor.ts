@@ -1,3 +1,4 @@
+import { trafficCommand, type TrafficSample } from './Traffic';
 import { NodeSSH } from 'node-ssh';
 import { exec } from 'child_process';
 import { promisify } from 'util';
@@ -739,7 +740,7 @@ class NodeExecutor {
       `if command -v ip6tables >/dev/null 2>&1; then ip6tables -N NEXUS_QUOTA 2>/dev/null || true; ip6tables -C OUTPUT -j NEXUS_QUOTA 2>/dev/null || ip6tables -I OUTPUT 1 -j NEXUS_QUOTA 2>/dev/null || true; ip6tables -C NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || ip6tables -A NEXUS_QUOTA -m owner --uid-owner "$USER_UID" -j RETURN 2>/dev/null || true; fi`,
     ].join(' && ');
 
-    return this.run(server, script);
+    return this.run(server, script + '\nresult=$?; ' + trafficCommand(true) + '; exit "$result"');
   }
 
   /**
@@ -763,7 +764,7 @@ class NodeExecutor {
     for (let i = 0; i < users.length; i += chunkSize) {
       const chunk = users.slice(i, i + chunkSize);
       const script = buildBatchUserSyncScript(chunk);
-      const res = await this.run(server, script);
+      const res = await this.run(server, script + '\nresult=$?; ' + trafficCommand(true) + '; exit "$result"');
       if (res.sandbox) anySandbox = true;
       if (res.ok) {
         syncedCount += chunk.length;
@@ -798,7 +799,7 @@ class NodeExecutor {
       `fi`,
       `rm -f /etc/nexus-panel/limits/${username}.json`,
     ].join('\n');
-    return this.run(server, script);
+    return this.run(server, script + '\nresult=$?; ' + trafficCommand(true) + '; exit "$result"');
   }
 
   public async setUserLock(server: ServerRecord, username: string, locked: boolean): Promise<ExecResult> {
@@ -1022,9 +1023,12 @@ class NodeExecutor {
       'ps = subprocess.check_output(["ps", "-eo", "pid=,ppid=,uid=,args="], text=True, stderr=subprocess.DEVNULL)',
       'ss_out = subprocess.check_output(["ss", "-tnp"], text=True, stderr=subprocess.DEVNULL) if shutil.which("ss") else ""',
       'ip_by_pid = {}',
+      `ports = {${Number(server.ssh_port) || 22}, ${Number(server.dropbear_port) || 0}}`,
       'for line in ss_out.splitlines():',
       '    m = re.search(r"ESTAB\\s+\\d+\\s+\\d+\\s+\\S+\\s+(\\S+):\\d+\\s+", line)',
       '    if not m:',
+      '        continue',
+      '    if int(line.split()[3].rsplit(":", 1)[1]) not in ports:',
       '        continue',
       '    peer_ip = m.group(1).strip("[]")',
       '    for pid_hit in re.findall(r"pid=(\\d+)", line):',
@@ -1044,7 +1048,10 @@ class NodeExecutor {
       '        continue',
       '    if usr == "root":',
       '        continue',
-      '    if args.startswith(("sshd:", "sshd-session:")):',
+      '    if args.split(None, 1)[0].rsplit("/", 1)[-1] == "dropbear" and int(ppid) > 1:',
+      '        peer = ip_by_pid.get(pid) or "Connected"',
+      '        print(f"{pid}|{usr}|{peer}|dropbear")',
+      '    elif args.startswith(("sshd:", "sshd-session:")):',
       '        if "[priv]" in args or "[net]" in args:',
       '            continue',
       '        peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or "Connected"',
@@ -1059,7 +1066,7 @@ class NodeExecutor {
     const SEP_PS = '===NEXUS_DROPBEAR_PS===';
     const SEP_LOG = '===NEXUS_DROPBEAR_LOG===';
     const combinedCmd = [
-      cmd,
+      cmd + ' || exit 1',
       `printf '\\n${SEP_PS}\\n'`,
       `ps -eo pid=,ppid=,comm= 2>/dev/null || true`,
       `printf '\\n${SEP_LOG}\\n'`,
@@ -1099,7 +1106,11 @@ class NodeExecutor {
     }
 
     for (const dbSess of parseDropbearSessions(psOutput, authLogOutput)) {
-      if (seenPids.has(dbSess.pid)) continue;
+      if (seenPids.has(dbSess.pid)) {
+        const worker = sessions.find(s => s.pid === dbSess.pid && s.protocol === 'dropbear' && s.username === dbSess.username);
+        if (worker && worker.clientIp === 'Connected') worker.clientIp = dbSess.clientIp;
+        continue;
+      }
       seenPids.add(dbSess.pid);
       sessions.push({
         username: dbSess.username,
@@ -1113,57 +1124,11 @@ class NodeExecutor {
     return { sessions, sandbox: false, ok: true };
   }
 
-  /**
-   * Read per-user byte deltas from the iptables/ip6tables NEXUS_QUOTA chains and atomically zero counters.
-   */
-  public async collectUserTrafficDeltas(
-    server: ServerRecord
-  ): Promise<{ deltas: Record<string, number>; sandbox: boolean; ok?: boolean; error?: string }> {
-    const pyScript = [
-      'import pwd, re, shutil, subprocess',
-      'outputs = []',
-      'for bin_name in ("iptables", "ip6tables"):',
-      '    if not shutil.which(bin_name):',
-      '        continue',
-      '    try:',
-      '        outputs.append(subprocess.check_output([bin_name, "-L", "NEXUS_QUOTA", "-v", "-n", "-x", "-Z"], text=True, stderr=subprocess.DEVNULL))',
-      '    except subprocess.CalledProcessError:',
-      '        pass',
-      'for out in outputs:',
-      '    for line in out.splitlines():',
-      '        m = re.search(r"^\\s*\\d+\\s+(\\d+)\\s+RETURN\\s+.*owner UID match\\s+(\\d+)", line)',
-      '        if not m:',
-      '            continue',
-      '        b, uid = int(m.group(1)), int(m.group(2))',
-      '        if b <= 0:',
-      '            continue',
-      '        try:',
-      '            print(f"{pwd.getpwuid(uid).pw_name}|{b}")',
-      '        except KeyError:',
-      '            pass',
-    ].join('\n');
-    const pyB64 = Buffer.from(pyScript, 'utf8').toString('base64');
-    const cmd = `printf '%s' '${pyB64}' | base64 -d | python3 -`;
-
-    const res = await this.run(server, cmd);
-    if (res.sandbox) {
-      return { deltas: {}, sandbox: true, ok: true };
-    }
-    if (!res.ok) {
-      return { deltas: {}, sandbox: false, ok: false, error: res.stderr || 'Failed to collect traffic deltas' };
-    }
-
-    const deltas: Record<string, number> = {};
-    for (const line of res.stdout.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const [username, bytesStr] = trimmed.split('|');
-      const bytes = Number(bytesStr);
-      if (username && Number.isFinite(bytes) && bytes > 0) {
-        deltas[username] = (deltas[username] || 0) + bytes;
-      }
-    }
-    return { deltas, sandbox: false, ok: true };
+  public async collectUserTraffic(server: ServerRecord): Promise<TrafficSample | null> {
+    const res = await this.run(server, trafficCommand(false));
+    if (res.sandbox) return null;
+    if (!res.ok) throw Error('Traffic collection failed');
+    return JSON.parse(res.stdout) as TrafficSample;
   }
 
   /**

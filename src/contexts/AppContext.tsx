@@ -32,6 +32,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   renewalUrl: '',
 };
 
+interface CreatedAccount {
+  user: VpnUser;
+  syncedCount: number;
+  queuedCount: number;
+}
+
 interface AppContextType {
   authStatus: AuthStatusResponse | null;
   authLoading: boolean;
@@ -58,7 +64,7 @@ interface AppContextType {
   logout: () => Promise<void>;
   logoutAllAdminSessions: () => Promise<{ revoked: number }>;
 
-  createUser: (payload: Record<string, unknown>) => Promise<any>;
+  createUser: (payload: Record<string, unknown>) => Promise<CreatedAccount>;
   bulkCreateUsers: (payload: Record<string, unknown>) => Promise<{ count: number; users: VpnUser[] }>;
   bulkUserAction: (payload: {
     userIds: number[];
@@ -292,6 +298,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  // Read the scheduler snapshot only. Never run node probes from an open browser.
+  useEffect(() => {
+    if (currentUser?.role !== 'client' || !clientPortal) return;
+    let stopped = false;
+    let inFlight = false;
+    const poll = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        const data = await apiRequest<Pick<VpnUser, 'id' | 'status' | 'usedBytes' | 'quotaBytes' |
+          'expiresAt' | 'firstConnectedAt' | 'activeSessions' | 'connections' | 'sessionsIncomplete' | 'trafficIncomplete'>>('/api/auth/client/activity');
+        if (stopped || data?.id !== currentUser.id) return;
+        if (data.status !== clientPortal.user.status) {
+          await refreshClientPortal();
+          return;
+        }
+        setClientPortal(prev => prev?.user.id === data.id ? { ...prev, user: { ...prev.user, ...data } } : prev);
+      } catch {
+        if (!stopped) setClientPortal(prev => prev && ({ ...prev, user: {
+          ...prev.user, sessionsIncomplete: true, trafficIncomplete: true, connections: [], activeSessions: 0,
+        }}));
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = window.setInterval(poll, 20_000);
+    document.addEventListener('visibilitychange', poll);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', poll);
+    };
+  }, [currentUser?.id, currentUser?.role, clientPortal?.user.id, clientPortal?.user.status, refreshClientPortal]);
+
   const refreshStatus = useCallback(async () => {
     try {
       const status = await apiRequest<AuthStatusResponse>('/api/auth/status', { skipAuth: true });
@@ -379,7 +419,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const createUser = useCallback(async (payload: Record<string, unknown>) => {
-    const res = await apiRequest('/api/users', { method: 'POST', body: payload });
+    const res = await apiRequest<CreatedAccount>('/api/users', { method: 'POST', body: payload });
     await refreshUsersAndOverview();
     return res;
   }, [refreshUsersAndOverview]);

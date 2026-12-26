@@ -1,11 +1,25 @@
 @import "tailwindcss";
+@import "@fontsource-variable/vazirmatn";
+@import "@fontsource-variable/plus-jakarta-sans";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Plus Jakarta Sans", "Vazirmatn", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Vazirmatn", ui-monospace, SFMono-Regular, monospace;
-  --font-fa: "Vazirmatn", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --color-zinc-50: #f4f7fa;
+  --color-zinc-100: #eaf0f4;
+  --color-zinc-200: #dce4ea;
+  --color-zinc-300: #c7d2dc;
+  --color-zinc-400: #9facbc;
+  --color-zinc-500: #52637a;
+  --color-zinc-600: #4b5a6e;
+  --color-zinc-700: #354456;
+  --color-zinc-800: #263342;
+  --color-zinc-900: #141f2c;
+  --color-zinc-950: #0b131e;
+
+  --font-sans: "Plus Jakarta Sans Variable", "Vazirmatn Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, Consolas, "Vazirmatn Variable", monospace;
+  --font-fa: "Vazirmatn Variable", "Plus Jakarta Sans Variable", ui-sans-serif, system-ui, sans-serif;
 
   --color-emerald-50: var(--primary-50, #ecfdf5);
   --color-emerald-100: var(--primary-100, #d1fae5);
@@ -51,7 +65,7 @@
   }
 
   html[lang="fa"] .font-mono {
-    font-family: "JetBrains Mono", "Vazirmatn", ui-monospace, SFMono-Regular, monospace;
+    font-family: ui-monospace, Consolas, "Vazirmatn Variable", monospace;
   }
 
   select {
@@ -95,4 +109,36 @@
   *:not(select)::-webkit-scrollbar-thumb:hover {
     background-color: rgba(113, 113, 122, 0.55);
   }
+}
+@layer base {
+  html.dark { --color-zinc-500: #899bad; }
+  button:enabled, summary { cursor: pointer; }
+  :where(a, button, input, select, textarea, summary):focus-visible {
+    outline: 3px solid var(--color-emerald-500);
+    outline-offset: 3px;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.subscription-banner {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 12% 0%, #18564e 0%, transparent 60%), linear-gradient(120deg, #102d34, #121d2b);
+  box-shadow: inset 0 0 0 1px #ffffff15;
+}
+.subscription-banner::before {
+  content: '';
+  z-index: -1;
+  position: absolute;
+  inset: 0;
+  background: repeating-radial-gradient(ellipse 55% 130% at 20% -74%, transparent 0 11px, #9bffeb25 12px, transparent 13px 19px);
+  mask-image: linear-gradient(to bottom, black, transparent 95%);
+  pointer-events: none;
 }

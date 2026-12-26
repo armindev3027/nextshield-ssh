@@ -199,7 +199,7 @@ EOF
   CREATED_POLICY_RC=1
 fi
 
-REQUIRED_PKGS=(git curl dropbear stunnel4 fail2ban python3 python3-systemd iptables ufw openssl)
+REQUIRED_PKGS=(git curl dropbear stunnel4 fail2ban python3 python3-systemd iptables nftables ufw openssl)
 if [ "${ENABLE_UDPGW}" -eq 1 ] && [ ! -x /usr/local/bin/badvpn-udpgw ]; then
   REQUIRED_PKGS+=(cmake build-essential gcc g++)
 fi
@@ -966,6 +966,11 @@ if command -v ip6tables >/dev/null 2>&1; then
 
   # F) IPv6: Per-IP new-connection rate limit
   apply_kernel_ratelimit ip6tables
+fi
+
+# Restore download tracking without replacing active counters on service restarts.
+if [ -f /etc/nexus-panel/quota.nft ] && command -v nft >/dev/null 2>&1; then
+  nft list table inet nextshield_rx >/dev/null 2>&1 || nft -f /etc/nexus-panel/quota.nft || echo "Download accounting unavailable" >&2
 fi
 
 # Persist rules when netfilter-persistent or /etc/iptables is present

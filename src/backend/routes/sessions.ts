@@ -125,6 +125,7 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
           const delStmt = db.prepare('DELETE FROM sessions WHERE server_id = ?');
           for (const srvId of polledServerIds) {
             delStmt.run(srvId);
+            db.prepare('UPDATE servers SET sessions_checked_at = ? WHERE id = ?').run(new Date().toISOString(), srvId);
           }
 
           const insertSess = db.prepare(`
