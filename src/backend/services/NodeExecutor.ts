@@ -806,16 +806,22 @@ class NodeExecutor {
     }
     // Always apply usermod first; then atomically sync /etc/nexus-panel/limits/<user>.json (fault-tolerant on corrupt JSON)
     const pyUpdateLock = [
-      `python3 -c 'import json,os,sys; p=sys.argv[1]; v=(sys.argv[2]=="1");`,
-      `d={"username":sys.argv[3]};`,
-      `try:`,
-      `  if os.path.isfile(p):`,
-      `    with open(p,"r",encoding="utf-8") as rf: d=json.load(rf)`,
-      `except Exception: pass;`,
-      `d["locked"]=v; tmp=p+".tmp";`,
-      `with open(tmp,"w",encoding="utf-8") as wf: json.dump(d,wf);`,
-      `os.replace(tmp,p)'`,
-      `/etc/nexus-panel/limits/${username}.json ${locked ? '1' : '0'} ${username}`,
+      `python3 - /etc/nexus-panel/limits/${username}.json ${locked ? '1' : '0'} ${username} <<'PY'`,
+      'import json, os, sys',
+      'p, v, u = sys.argv[1], (sys.argv[2] == "1"), sys.argv[3]',
+      'd = {"username": u}',
+      'try:',
+      '    if os.path.isfile(p):',
+      '        with open(p, "r", encoding="utf-8") as rf:',
+      '            d = json.load(rf)',
+      'except Exception:',
+      '    pass',
+      'd["locked"] = v',
+      'tmp = p + ".tmp"',
+      'with open(tmp, "w", encoding="utf-8") as wf:',
+      '    json.dump(d, wf)',
+      'os.replace(tmp, p)',
+      'PY',
     ].join('\n');
     const pyB64 = Buffer.from(pyUpdateLock, 'utf8').toString('base64');
     const syncMeta = `mkdir -p /etc/nexus-panel/limits && (printf '%s' '${pyB64}' | base64 -d | bash || true)`;
@@ -952,32 +958,48 @@ class NodeExecutor {
   public async readLiveSessions(
     server: ServerRecord
   ): Promise<{ sessions: ParsedSession[]; sandbox: boolean; ok?: boolean; error?: string }> {
-    // Parse active OpenSSH (sshd: / OpenSSH 9.8+ sshd-session:) user sessions while deduplicating priv-sep children;
+    // Parse active OpenSSH (sshd: / OpenSSH 9.8+ & 10.x sshd-session:) user sessions using UID->pwd lookup
+    // so usernames longer than 8 chars are never truncated by `ps -eo user=`.
     // Dropbear sessions are correlated accurately via comm === 'dropbear' && ppid > 1 + auth logs below.
-    const cmd = [
-      `python3 -c '`,
-      `import re, subprocess;`,
-      `ps = subprocess.check_output(["ps", "-eo", "pid=,ppid=,user=,args="], text=True, stderr=subprocess.DEVNULL);`,
-      `ss = subprocess.check_output(["ss", "-tnp"], text=True, stderr=subprocess.DEVNULL) if subprocess.call(["which", "ss"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0 else "";`,
-      `ip_by_pid = {};`,
-      `for line in ss.splitlines():`,
-      `  m = re.search(r"ESTAB\\s+\\d+\\s+\\d+\\s+\\S+\\s+(\\S+):\\d+\\s+.*pid=(\\d+)", line);`,
-      `  if m: ip_by_pid[m.group(2)] = m.group(1).strip("[]");`,
-      `seen = set();`,
-      `for line in ps.splitlines():`,
-      `  parts = line.strip().split(None, 3);`,
-      `  if len(parts) < 4: continue;`,
-      `  pid, ppid, usr, args = parts;`,
-      `  if usr == "root": continue;`,
-      `  if args.startswith(("sshd:", "sshd-session:")):`,
-      `    if "[priv]" in args or "[net]" in args: continue;`,
-      `    peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or "Connected";`,
-      `    key = (usr, ppid, "openssh");`,
-      `    if key in seen: continue;`,
-      `    seen.add(key);`,
-      `    print(f"{pid}|{usr}|{peer}|openssh");`,
-      `'`,
-    ].join(' ');
+    const pyScript = [
+      'import pwd, re, shutil, subprocess',
+      'ps = subprocess.check_output(["ps", "-eo", "pid=,ppid=,uid=,args="], text=True, stderr=subprocess.DEVNULL)',
+      'ss_out = subprocess.check_output(["ss", "-tnp"], text=True, stderr=subprocess.DEVNULL) if shutil.which("ss") else ""',
+      'ip_by_pid = {}',
+      'for line in ss_out.splitlines():',
+      '    m = re.search(r"ESTAB\\s+\\d+\\s+\\d+\\s+\\S+\\s+(\\S+):\\d+\\s+", line)',
+      '    if not m:',
+      '        continue',
+      '    peer_ip = m.group(1).strip("[]")',
+      '    for pid_hit in re.findall(r"pid=(\\d+)", line):',
+      '        ip_by_pid[pid_hit] = peer_ip',
+      'seen = set()',
+      'for line in ps.splitlines():',
+      '    parts = line.strip().split(None, 3)',
+      '    if len(parts) < 4:',
+      '        continue',
+      '    pid, ppid, uid_s, args = parts',
+      '    try:',
+      '        uid = int(uid_s)',
+      '        if uid == 0:',
+      '            continue',
+      '        usr = pwd.getpwuid(uid).pw_name',
+      '    except Exception:',
+      '        continue',
+      '    if usr == "root":',
+      '        continue',
+      '    if args.startswith(("sshd:", "sshd-session:")):',
+      '        if "[priv]" in args or "[net]" in args:',
+      '            continue',
+      '        peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or "Connected"',
+      '        key = (usr, ppid, "openssh")',
+      '        if key in seen:',
+      '            continue',
+      '        seen.add(key)',
+      '        print(f"{pid}|{usr}|{peer}|openssh")',
+    ].join('\n');
+    const pyB64 = Buffer.from(pyScript, 'utf8').toString('base64');
+    const cmd = `printf '%s' '${pyB64}' | base64 -d | python3 -`;
     const SEP_PS = '===NEXUS_DROPBEAR_PS===';
     const SEP_LOG = '===NEXUS_DROPBEAR_LOG===';
     const combinedCmd = [
@@ -1041,24 +1063,31 @@ class NodeExecutor {
   public async collectUserTrafficDeltas(
     server: ServerRecord
   ): Promise<{ deltas: Record<string, number>; sandbox: boolean; ok?: boolean; error?: string }> {
-    const cmd = [
-      `python3 -c '`,
-      `import pwd, re, shutil, subprocess;`,
-      `outputs = [];`,
-      `for bin_name in ("iptables", "ip6tables"):`,
-      `  if not shutil.which(bin_name): continue;`,
-      `  try: outputs.append(subprocess.check_output([bin_name, "-L", "NEXUS_QUOTA", "-v", "-n", "-x", "-Z"], text=True, stderr=subprocess.DEVNULL));`,
-      `  except subprocess.CalledProcessError: pass;`,
-      `for out in outputs:`,
-      `  for line in out.splitlines():`,
-      `    m = re.search(r"^\\s*\\d+\\s+(\\d+)\\s+RETURN\\s+.*owner UID match\\s+(\\d+)", line);`,
-      `    if not m: continue;`,
-      `    b, uid = int(m.group(1)), int(m.group(2));`,
-      `    if b <= 0: continue;`,
-      `    try: print(f"{pwd.getpwuid(uid).pw_name}|{b}");`,
-      `    except KeyError: pass;`,
-      `'`,
-    ].join(' ');
+    const pyScript = [
+      'import pwd, re, shutil, subprocess',
+      'outputs = []',
+      'for bin_name in ("iptables", "ip6tables"):',
+      '    if not shutil.which(bin_name):',
+      '        continue',
+      '    try:',
+      '        outputs.append(subprocess.check_output([bin_name, "-L", "NEXUS_QUOTA", "-v", "-n", "-x", "-Z"], text=True, stderr=subprocess.DEVNULL))',
+      '    except subprocess.CalledProcessError:',
+      '        pass',
+      'for out in outputs:',
+      '    for line in out.splitlines():',
+      '        m = re.search(r"^\\s*\\d+\\s+(\\d+)\\s+RETURN\\s+.*owner UID match\\s+(\\d+)", line)',
+      '        if not m:',
+      '            continue',
+      '        b, uid = int(m.group(1)), int(m.group(2))',
+      '        if b <= 0:',
+      '            continue',
+      '        try:',
+      '            print(f"{pwd.getpwuid(uid).pw_name}|{b}")',
+      '        except KeyError:',
+      '            pass',
+    ].join('\n');
+    const pyB64 = Buffer.from(pyScript, 'utf8').toString('base64');
+    const cmd = `printf '%s' '${pyB64}' | base64 -d | python3 -`;
 
     const res = await this.run(server, cmd);
     if (res.sandbox) {

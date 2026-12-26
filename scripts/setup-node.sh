@@ -999,6 +999,7 @@ cat <<'AGENTEOF' > /usr/local/bin/nexus-agent.py
 import glob
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -1050,7 +1051,7 @@ def read_dropbear_auth_map():
 def collect_active_sessions():
     try:
         ps_out = subprocess.check_output(
-            ["ps", "-eo", "pid=,ppid=,user=,comm=,args="],
+            ["ps", "-eo", "pid=,ppid=,uid=,comm=,args="],
             text=True,
             stderr=subprocess.DEVNULL,
         )
@@ -1065,10 +1066,11 @@ def collect_active_sessions():
         parts = line.strip().split(None, 4)
         if len(parts) < 5:
             continue
-        pid_s, ppid_s, usr, comm, cmd = parts
+        pid_s, ppid_s, uid_s, comm, cmd = parts
         try:
             pid = int(pid_s)
             ppid = int(ppid_s)
+            uid = int(uid_s)
         except ValueError:
             continue
 
@@ -1076,6 +1078,12 @@ def collect_active_sessions():
             dropbear_workers.append(pid)
             continue
 
+        if uid == 0:
+            continue
+        try:
+            usr = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            continue
         if usr == "root":
             continue
         if cmd.startswith(("sshd:", "sshd-session:")):
