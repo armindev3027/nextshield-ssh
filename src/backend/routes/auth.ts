@@ -488,9 +488,21 @@ router.post('/client/rotate-password', requireAuth, async (req, res) => {
     locked: shouldUserBeLocked(client),
   });
 
-  // Then kick any active SSH PIDs cleanly without aborting if a single node is unreachable
+  // Kick live OS tunnel processes (OpenSSH + Dropbear) across all assigned nodes immediately,
+  // plus any cached session PIDs on previously assigned servers.
   let kickedCount = 0;
+  const kickedServerIds = new Set<number>();
+  for (const srv of assignedServers) {
+    kickedServerIds.add(srv.id);
+    try {
+      const kickRes = await nodeExecutor.kickUserSessions(srv, client.username);
+      kickedCount += kickRes.killedCount;
+    } catch {
+      // Ignore transient per-node kill failures; password is already rotated
+    }
+  }
   for (const sess of activeSessions) {
+    if (kickedServerIds.has(sess.server_id)) continue;
     const srv = serverById.get(sess.server_id);
     if (!srv) continue;
     try {

@@ -838,6 +838,61 @@ class NodeExecutor {
     return this.run(server, `kill -9 ${pid}`);
   }
 
+  /**
+   * Immediately terminate all live OpenSSH and Dropbear tunnel processes for a specific user
+   * directly on the target OS (does not rely on stale cached session tables).
+   */
+  public async kickUserSessions(
+    server: ServerRecord,
+    username: string
+  ): Promise<{ ok: boolean; killedCount: number; sandbox: boolean }> {
+    if (!isValidLinuxUsername(username)) {
+      throw new Error('Invalid Linux username format');
+    }
+    const pyScript = [
+      'import json, os, signal, subprocess, sys',
+      'target = sys.argv[1]',
+      'killed = set()',
+      'if os.path.isfile("/usr/local/bin/nexus-agent.py"):',
+      '    try:',
+      '        raw = subprocess.check_output(["python3", "/usr/local/bin/nexus-agent.py", "--sessions"], text=True, stderr=subprocess.DEVNULL)',
+      '        for row in json.loads(raw or "[]"):',
+      '            pid = row.get("pid")',
+      '            if row.get("username") == target and isinstance(pid, int) and pid > 1:',
+      '                try:',
+      '                    os.kill(pid, signal.SIGKILL)',
+      '                    killed.add(pid)',
+      '                except ProcessLookupError:',
+      '                    pass',
+      '    except Exception:',
+      '        pass',
+      'try:',
+      '    out = subprocess.check_output(["pgrep", "-u", target], text=True, stderr=subprocess.DEVNULL)',
+      '    for tok in out.split():',
+      '        pid = int(tok)',
+      '        if pid > 1 and pid not in killed:',
+      '            try:',
+      '                os.kill(pid, signal.SIGKILL)',
+      '                killed.add(pid)',
+      '            except ProcessLookupError:',
+      '                pass',
+      'except Exception:',
+      '    pass',
+      'print(len(killed))',
+    ].join('\n');
+    const pyB64 = Buffer.from(pyScript, 'utf8').toString('base64');
+    const res = await this.run(server, `printf '%s' '${pyB64}' | base64 -d | python3 - ${username}`);
+    if (res.sandbox) {
+      return { ok: true, killedCount: 0, sandbox: true };
+    }
+    const count = parseInt((res.stdout || '').trim().split('\n').pop() || '0', 10);
+    return {
+      ok: res.ok,
+      killedCount: Number.isFinite(count) && count > 0 ? count : 0,
+      sandbox: false,
+    };
+  }
+
   public async collectMetrics(server: ServerRecord): Promise<NodeMetrics> {
     const probeCmd = [
       `CPU=$(top -bn1 | awk '/Cpu\\(s\\)/ {print 100 - $8}' | head -n1)`,

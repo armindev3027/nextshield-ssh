@@ -16,7 +16,7 @@ Built with **Node.js 22 (built-in `node:sqlite`)**, **Express**, **React 19**, a
 NextShield SSH separates the **Control Plane** from the **Tunneling Nodes**:
 
 - **Control Plane (Web UI + API + SQLite + Sync Queue)**: Manages administrators, user pools, quotas, expiration policies, SSH key vault, and orchestrates remote nodes over SSH using a bounded concurrency worker pool, per-node circuit breakers, and a persistent outbox sync queue.
-- **Ubuntu Tunneling Nodes (`scripts/setup-node.sh`)**: Run **OpenSSH**, **Dropbear**, **BadVPN UDPGW**, **WebSocket-SSH**, **Stunnel4 TLS**, **Fail2Ban**, **NextShield Agent**, and **IPv4/IPv6 `iptables`/`ip6tables` isolation & quota chains** (`NEXUS_ISOLATE` and `NEXUS_QUOTA`).
+- **Ubuntu Tunneling Nodes (`scripts/setup-node.sh`)**: Run **OpenSSH**, **Dropbear**, **BadVPN UDPGW**, **WebSocket-SSH**, **Stunnel4 TLS**, **Fail2Ban**, **NextShield Agent**, and **IPv4/IPv6 `iptables`/`ip6tables` isolation & quota chains** (`NEXUS_ISOLATE` and `NEXUS_QUOTA`). Automatically preserves custom SSH ports and shifts conflicting tunnel ports cleanly.
 
 > **Deployment Mode Difference:**
 > - **Ubuntu VPS Installer (`install-panel.sh`)**: Provisions the Control Plane **plus** the complete local Ubuntu node tunneling stack on the same host (and can also manage any number of remote nodes).
@@ -36,7 +36,7 @@ NextShield SSH separates the **Control Plane** from the **Tunneling Nodes**:
   - **Per-Node Circuit Breakers** isolate unreachable/slow nodes automatically so fleet health checks never stall.
   - **Persistent Outbox Sync Queue** replays pending user create/update/lock/delete jobs automatically with exponential backoff once offline nodes recover.
   - **Pre-Flight SSH Connection Tester** verifies reachability, latency (`ms`), OS version, and host fingerprint before saving manual nodes.
-- **Complete Ubuntu 20.04 / 22.04 / 24.04 Tunneling Stack**:
+- **Complete Ubuntu 20.04 / 22.04 / 24.04 / 26.04 LTS Tunneling Stack**:
   - **OpenSSH** (safe `sshd_config.d` + Ubuntu 24.04 `ssh.socket` override with `sshd -t` validation)
   - **Dropbear** lightweight secondary SSH daemon (port-22 `dpkg` race-safe installer & systemd override)
   - **BadVPN UDPGW** for UDP-over-TCP (voice calls & online gaming)
@@ -50,7 +50,7 @@ NextShield SSH separates the **Control Plane** from the **Tunneling Nodes**:
 
 ---
 
-## Quick Install on Ubuntu (20.04 / 22.04 / 24.04 LTS)
+## Quick Install on Ubuntu (20.04 / 22.04 / 24.04 / 26.04 LTS)
 
 Run the standalone one-line installer as `root` on a fresh Ubuntu VPS:
 
@@ -162,7 +162,7 @@ npm run dev
 ### امکانات کلیدی
 - **اتصال خودکار نود با یک دستور امن:** تولید توکن ۱۵ دقیقه‌ای و یک‌بارمصرف در پنل؛ نصب خودکار کلید `Ed25519`، راه‌اندازی هر ۵ پروتکل، پین کردن اثرانگشت SSH (محافظت در برابر حملات میانی) و همگام‌سازی خودکار کاربران گروه.
 - **پایداری بالا در تعداد نودهای زیاد:** مدیریت صف هم‌زمانی (Worker Pool)، قطع‌کننده مدار (Circuit Breaker) برای ایزوله‌سازی نودهای آفلاین و **صف همگام‌سازی ماندگار** برای اعمال خودکار تغییرات پس از آنلاین شدن نودها.
-- **پشتیبانی کامل از ۵ پروتکل تونل روی Ubuntu 20.04 / 22.04 / 24.04:** OpenSSH (سازگار با `ssh.socket` اوبونتو ۲۴.۰۴)، Dropbear، BadVPN UDPGW (تماس و بازی)، WebSocket-SSH و Stunnel TLS.
+- **پشتیبانی کامل از ۵ پروتکل تونل روی Ubuntu 20.04–26.04 LTS:** OpenSSH (سازگار با `ssh.socket` اوبونتو ۲۴.۰۴/۲۶.۰۴ و حفظ خودکار پورت فعلی SSH)، Dropbear، BadVPN UDPGW (تماس و بازی)، WebSocket-SSH و Stunnel TLS با جابه‌جایی هوشمند پورت‌های اشغال‌شده.
 - **محدودیت‌های واقعی و ایزوله‌سازی IPv4 + IPv6:** محاسبه حجم واقعی با `iptables` و `ip6tables` (`NEXUS_QUOTA`)، مسدودسازی دسترسی کاربران تونل به شبکه داخلی و پورت پنل (`NEXUS_ISOLATE`)، انقضا از اولین اتصال، کنترل تعداد نشست هم‌زمان، ساخت دسته‌ای تا ۵۰ اکانت و پورتال اختصاصی کاربر با QR Code.
 - **نکته استقرار با Docker:** نسخه Docker صرفاً **Control Plane** را برای مدیریت نودهای ریموت اجرا می‌کند؛ برای نصب کامل پنل + پروتکل‌های تونل روی سرور اوبونتو از اسکریپت نصب زیر استفاده کنید.
 

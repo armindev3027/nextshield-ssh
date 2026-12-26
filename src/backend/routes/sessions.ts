@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { getConfig } from '../config';
 import { addSystemLog, getDb, runInTransaction } from '../db';
-import { isValidPid } from '../validators';
+import { isValidPid, safeParseNumberArray } from '../validators';
 import { requireAdmin } from '../middleware/auth';
 import { ClusterSessionItem, evaluateClusterSessionLimits } from '../domain/rules';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from '../services/NodeExecutor';
@@ -191,7 +191,7 @@ router.post('/:id/kill', requireAdmin, async (req, res) => {
   res.json({ success: true });
 });
 
-// Kick all sessions for a specific user
+// Kick all sessions for a specific user (directly on assigned nodes + cached session PIDs)
 router.post('/kick-user/:userId', requireAdmin, async (req, res) => {
   const userId = Number(req.params.userId);
   const db = getDb();
@@ -202,15 +202,35 @@ router.post('/kick-user/:userId', requireAdmin, async (req, res) => {
   }
 
   const sessions = db.prepare('SELECT * FROM sessions WHERE user_id = ?').all(userId) as any[];
+  const group = user.group_id
+    ? (db.prepare('SELECT server_ids FROM groups WHERE id = ?').get(user.group_id) as { server_ids: string } | undefined)
+    : undefined;
+  const serverIds = group ? safeParseNumberArray(group.server_ids) : [];
+  const allServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+  const assignedServers = allServers.filter(s => serverIds.includes(s.id));
+
+  let kicked = 0;
+  const kickedServerIds = new Set<number>();
+  await runWithConcurrency(assignedServers, 6, async srv => {
+    kickedServerIds.add(srv.id);
+    try {
+      const r = await nodeExecutor.kickUserSessions(srv, user.username);
+      kicked += r.killedCount;
+    } catch {
+      // Continue kicking remaining nodes
+    }
+  });
   for (const s of sessions) {
-    const server = db.prepare('SELECT * FROM servers WHERE id = ?').get(s.server_id) as unknown as ServerRecord | undefined;
+    if (kickedServerIds.has(s.server_id)) continue;
+    const server = allServers.find(srv => srv.id === s.server_id);
     if (server && isValidPid(s.pid)) {
-      await nodeExecutor.killPid(server, Number(s.pid));
+      const r = await nodeExecutor.killPid(server, Number(s.pid));
+      if (r.ok) kicked += 1;
     }
   }
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
-  addSystemLog('info', 'sessions', `Disconnected all active sessions for '${user.username}'.`);
-  res.json({ success: true, kicked: sessions.length });
+  addSystemLog('info', 'sessions', `Disconnected all active sessions for '${user.username}' (terminated ${kicked} process(es)).`);
+  res.json({ success: true, kicked: Math.max(kicked, sessions.length) });
 });
 
 export default router;
