@@ -16,6 +16,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OPS="${REPO_ROOT}/scripts/nextshield-ops.sh"
 INSTALLER="${REPO_ROOT}/scripts/install-panel.sh"
+PKG_VERSION="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version)' "${REPO_ROOT}/package.json")"
+TEST_TAG="v${PKG_VERSION}"
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -287,9 +289,9 @@ make_named_artifact() {
   rm -rf "${tmp_dir}"
   sha256sum "${out_dir}/${name}.tar.gz" | awk '{print $1}'
 }
-SHA_A="$(make_named_artifact "${ART_DIR}" v1.0.0 "${COMMIT_A}" ns-a)"
-SHA_B="$(make_named_artifact "${ART_DIR}" v1.0.0 "${COMMIT_B}" ns-b)"
-SHA_BAD="$(make_named_artifact "${ART_DIR}" v1.0.0 "${COMMIT_BAD}" ns-bad)"
+SHA_A="$(make_named_artifact "${ART_DIR}" "${TEST_TAG}" "${COMMIT_A}" ns-a)"
+SHA_B="$(make_named_artifact "${ART_DIR}" "${TEST_TAG}" "${COMMIT_B}" ns-b)"
+SHA_BAD="$(make_named_artifact "${ART_DIR}" "${TEST_TAG}" "${COMMIT_BAD}" ns-bad)"
 ARTIFACT_A="${ART_DIR}/ns-a.tar.gz"
 ARTIFACT_B="${ART_DIR}/ns-b.tar.gz"
 ARTIFACT_BAD="${ART_DIR}/ns-bad.tar.gz"
@@ -334,7 +336,7 @@ else
   cat "${WORK}/installer.log" >&2
   exit 1
 fi
-assert_contains "${WORK}/installer.log" "[OK] Installed NextShield SSH 1.0.0 (aaaaaaaaaaaa)" "installer install message"
+assert_contains "${WORK}/installer.log" "[OK] Installed NextShield SSH ${PKG_VERSION} (aaaaaaaaaaaa)" "installer install message"
 assert_file "${PANEL}/release.json"
 assert_file "${PANEL}/.env"
 assert_file "${PANEL}/dist/server.cjs"
@@ -380,7 +382,7 @@ else
   exit 1
 fi
 assert_contains "${PANEL}/release.json" "\"commit\": \"${COMMIT_B}\"" "update B release"
-assert_contains "${WORK}/update-b.log" "Updated NextShield SSH to 1.0.0" "update B message"
+assert_contains "${WORK}/update-b.log" "Updated NextShield SSH to ${PKG_VERSION}" "update B message"
 [ "$(sha256sum "${PANEL}/.env" | awk '{print $1}')" = "${ENV_HASH}" ] && pass ".env preserved across update" || fail ".env changed during update"
 [ "$(sha256sum "${PANEL}/data/.vault_secret" | awk '{print $1}')" = "${VAULT_HASH}" ] && pass "vault secret preserved across update" || fail "vault secret changed"
 backup_count="$(find "${PANEL}/backups" -maxdepth 1 -type f -name 'nextshield-db-*.sqlite' | wc -l | tr -d ' ')"
@@ -397,7 +399,7 @@ NODE
 pass "database intact after update"
 # status reports release and WAL-inclusive size
 bash /usr/local/bin/nextshield status >"${WORK}/status.log" 2>&1 || true
-assert_contains "${WORK}/status.log" "Release          : 1.0.0 (bbbbbbbbbbbb, artifact)" "status release"
+assert_contains "${WORK}/status.log" "Release          : ${PKG_VERSION} (bbbbbbbbbbbb, artifact)" "status release"
 assert_contains "${WORK}/status.log" "WAL" "status DB size includes WAL"
 
 # Minimal Debian/Ubuntu hosts may lack `free`; status must report n/a instead of exiting silently.
@@ -414,7 +416,7 @@ else
   fail "status failed when free is unavailable"
   cat "${WORK}/status-nofree.log" >&2
 fi
-assert_contains "${WORK}/status-nofree.log" "Release          : 1.0.0 (bbbbbbbbbbbb, artifact)" "status release without free"
+assert_contains "${WORK}/status-nofree.log" "Release          : ${PKG_VERSION} (bbbbbbbbbbbb, artifact)" "status release without free"
 assert_contains "${WORK}/status-nofree.log" "Memory   : n/a" "status memory fallback without free"
 
 # Checksum mismatch abort
