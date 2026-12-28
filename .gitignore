@@ -3,6 +3,10 @@ node_modules/
 build/
 dist/
 coverage/
+release.json
+release-out/
+.nextshield-install.json
+.nextshield-stage.*
 
 # Runtime Database, Backups & Encrypted Vault Data (NEVER commit)
 data/

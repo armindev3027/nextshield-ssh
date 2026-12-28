@@ -281,6 +281,16 @@ test('4. C1 + M2: enroll token validates groupId, persists protocol flags & pane
 });
 
 test('5. H1: protocol actions reject fake install/uninstall & openssh stop, and never mutate DB on failure', async () => {
+  // Fresh installs default Dropbear off; existing Dropbear-enabled nodes keep
+  // their current service until an admin changes it. Enable it here only to
+  // exercise protocol stop/port failure paths against a Dropbear-enabled node.
+  const seededServer = getDb().prepare('SELECT enable_dropbear, services_status FROM servers WHERE id = 1').get() as any;
+  assert.equal(seededServer.enable_dropbear, 0);
+  assert.equal(JSON.parse(seededServer.services_status).dropbear, 'inactive');
+  getDb()
+    .prepare('UPDATE servers SET enable_dropbear = 1, services_status = ? WHERE id = 1')
+    .run(JSON.stringify({ openssh: 'active', dropbear: 'active', udpgw: 'active', ws: 'active', stunnel: 'active', fail2ban: 'active' }));
+
   const installRes = await api('/api/servers/1/protocols', {
     method: 'POST',
     json: { protocol: 'dropbear', action: 'install' },
@@ -315,6 +325,9 @@ test('5. H1: protocol actions reject fake install/uninstall & openssh stop, and 
   const portBody = await readJson(dropbearPort);
   assert.equal(portBody?.success, false);
   assert.equal(portBody?.server?.dropbearPort, 443);
+  getDb()
+    .prepare('UPDATE servers SET enable_dropbear = 0, services_status = ? WHERE id = 1')
+    .run(JSON.stringify({ openssh: 'active', dropbear: 'inactive', udpgw: 'active', ws: 'active', stunnel: 'active', fail2ban: 'active' }));
 });
 
 test('6. H6: negative/NaN quotaGb rejected on POST, bulk, and PUT', async () => {
@@ -867,4 +880,38 @@ test('Usage combines independent counters, ignores duplicate polls and rolls bac
   assert.equal(usage(), 2040);
   recordTraffic(1, {...sample, boot:'second'});
   assert.equal(usage(), 3070);
+});
+
+test('settled usage agrees across SQLite, admin, signed-in client, activity and public subscription', async () => {
+  const db = getDb();
+  const username = 'usage_agreement';
+  const password = 'LocalTest#2026';
+  const created = await api('/api/users', {
+    method: 'POST', json: { username, password, quotaGb: 1, groupId: 1 },
+  });
+  assert.equal(created.status, 201);
+  const { user } = await readJson(created);
+  const login = await api('/api/auth/login', { method: 'POST', auth: false, json: { username, password } });
+  assert.equal(login.status, 200);
+  const headers = { Authorization: 'Bearer ' + (await readJson(login)).token };
+  const sample = { boot: 'usage-test', counters: { rx: { [username]: 1100000000 }, tx4: { [username]: 12345 } }, errors: [] };
+  recordTraffic(1, sample);
+  recordTraffic(1, sample);
+  const [users, me, activity, sub] = await Promise.all([
+    api('/api/users'), fetch(baseUrl + '/api/auth/me', { headers }),
+    fetch(baseUrl + '/api/auth/client/activity', { headers }),
+    api('/api/users/sub/' + user.subToken, { auth: false }),
+  ]);
+  for (const res of [users, me, activity, sub]) assert.equal(res.status, 200);
+  const adminRow = (await readJson(users)).find((u: any) => u.id === user.id);
+  const client = (await readJson(me)).user;
+  const current = await readJson(activity);
+  const publicPage = await readJson(sub);
+  const stored = db.prepare('SELECT used_bytes FROM users WHERE id=?').get(user.id)!;
+  assert.equal(stored.used_bytes, 1100012345);
+  for (const item of [adminRow, client, current, publicPage]) {
+    assert.equal(item.usedBytes, stored.used_bytes);
+    assert.equal(item.status, 'quota_exceeded');
+  }
+  assert.equal('connections' in publicPage, false);
 });

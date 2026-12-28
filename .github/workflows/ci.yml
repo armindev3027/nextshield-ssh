@@ -30,7 +30,11 @@ jobs:
         run: |
           bash -n scripts/install-panel.sh
           bash -n scripts/setup-node.sh
-          if grep -Pl '\r' scripts/install-panel.sh scripts/setup-node.sh; then
+          bash -n scripts/nextshield-ops.sh
+          bash -n scripts/build-release-artifact.sh
+          bash -n scripts/tests/reliability-integration.sh
+          bash -n scripts/tests/installer-source-test.sh
+          if grep -Pl '\r' scripts/install-panel.sh scripts/setup-node.sh scripts/nextshield-ops.sh scripts/build-release-artifact.sh scripts/tests/reliability-integration.sh scripts/tests/installer-source-test.sh; then
             echo "CRLF line endings detected in shell scripts!" >&2
             exit 1
           fi
@@ -87,6 +91,96 @@ jobs:
             sleep 0.5
           done
           echo "Production server failed to become ready." >&2
+          exit 1
+
+  reliability:
+    name: Backup, Update, Rollback & Uninstall Integration (shims)
+    runs-on: ubuntu-24.04
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Run disposable reliability integration suite
+        run: |
+          set -euo pipefail
+          sudo env "PATH=$PATH" bash scripts/tests/reliability-integration.sh
+
+  release-artifact:
+    name: Prebuilt Release Artifact Build & Runtime Smoke Test
+    runs-on: ubuntu-24.04
+    needs: verify
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Build deterministic release artifact
+        run: |
+          set -euo pipefail
+          TAG="v$(node -p 'require("./package.json").version')"
+          COMMIT="$(git rev-parse HEAD)"
+          EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="${EPOCH}" bash scripts/build-release-artifact.sh \
+            --out-dir release-out --tag "${TAG}" --commit "${COMMIT}" --arch x64
+          SHA256="$(awk '{print $1}' release-out/nextshield-ssh-${TAG}-linux-x64.tar.gz.sha256)"
+          SOURCE_DATE_EPOCH="${EPOCH}" bash scripts/build-release-artifact.sh \
+            --out-dir release-out-2 --tag "${TAG}" --commit "${COMMIT}" --arch x64
+          SHA256_2="$(awk '{print $1}' release-out-2/nextshield-ssh-${TAG}-linux-x64.tar.gz.sha256)"
+          if [ "${SHA256}" != "${SHA256_2}" ]; then
+            echo "Reproducibility FAIL: two builds produced different SHA-256 digests." >&2
+            exit 1
+          fi
+          echo "Reproducible artifact SHA-256: ${SHA256}"
+
+      - name: Smoke-test extracted artifact without dev dependencies
+        run: |
+          set -euo pipefail
+          TAG="v$(node -p 'require("./package.json").version')"
+          ARTIFACT="release-out/nextshield-ssh-${TAG}-linux-x64.tar.gz"
+          (cd release-out && sha256sum -c "nextshield-ssh-${TAG}-linux-x64.tar.gz.sha256")
+          TMP="$(mktemp -d)"
+          trap 'kill "${SERVER_PID:-0}" 2>/dev/null || true; rm -rf "${TMP}"' EXIT
+          mkdir -p "${TMP}/app" "${TMP}/data"
+          tar -xzf "${ARTIFACT}" -C "${TMP}/app"
+          (
+            cd "${TMP}/app"
+            NODE_ENV=production PORT=39127 HOST=127.0.0.1 \
+              VAULT_SECRET=ci-release-smoke-vault-secret-123456 \
+              NEXTSHIELD_DATA_DIR="${TMP}/data" \
+              node dist/server.cjs
+          ) &
+          SERVER_PID=$!
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:39127/api/auth/status | grep -q "needsBootstrap"; then
+              if curl -fsS http://127.0.0.1:39127/server.cjs | grep -q "node:sqlite"; then
+                echo "SECURITY FAIL: /server.cjs exposed from release artifact!" >&2
+                exit 1
+              fi
+              curl -fsS http://127.0.0.1:39127/ | grep -qi "<!doctype html"
+              echo "Release artifact smoke test passed."
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Release artifact server failed to become ready." >&2
           exit 1
 
   docker:

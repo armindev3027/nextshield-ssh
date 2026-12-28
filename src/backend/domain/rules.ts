@@ -94,6 +94,45 @@ export interface BatchSyncUserSpec {
   locked: boolean;
 }
 
+const UTC_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Linux `chage -E` only accepts a calendar date (YYYY-MM-DD) and locks the
+ * account at the start of that calendar day (interpreted in UTC by prefixing
+ * the command with TZ=UTC). The panel stores an exact UTC timestamp, so a
+ * floor date cuts access early (e.g. a 15:00Z expiry locks at 00:00Z).
+ *
+ * We therefore use the smallest UTC calendar date that is NOT before the exact
+ * expiry:
+ *   - exact midnight UTC -> same date (chage locks at exactly that instant)
+ *   - any later time     -> next UTC date (chage never cuts early)
+ *
+ * Exact-time enforcement is handled by the scheduler/nexus-agent, which lock
+ * the account at `expiresAt` itself. Invalid non-null values never become
+ * "unlimited" (-1); they throw so the sync fails/queues as unconfirmed instead
+ * of silently extending access.
+ */
+export function formatLinuxAccountExpiry(expiresAt: string | null | undefined): string {
+  if (expiresAt === null || expiresAt === undefined || String(expiresAt).trim() === '') return '-1';
+  const ms = Date.parse(String(expiresAt));
+  if (!Number.isFinite(ms)) {
+    throw new Error('Invalid expiry timestamp');
+  }
+  const flooredDay = Math.floor(ms / UTC_DAY_MS) * UTC_DAY_MS;
+  const ceilingMs = ms === flooredDay ? ms : flooredDay + UTC_DAY_MS;
+  return new Date(ceilingMs).toISOString().slice(0, 10);
+}
+
+/**
+ * Determine the exact UTC instant at which chage's daily ceiling date starts.
+ * Useful for tests and diagnostics; returns null for unlimited/invalid values.
+ */
+export function linuxExpiryDateStartMs(expiresAt: string | null | undefined): number | null {
+  const flag = formatLinuxAccountExpiry(expiresAt);
+  if (flag === '-1') return null;
+  return Date.parse(flag + 'T00:00:00.000Z');
+}
+
 /**
  * Build a single atomic, injection-safe bash script that provisions or updates N users
  * in one SSH round-trip using a batched chpasswd payload and per-user metadata files.
@@ -102,6 +141,8 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
   if (users.length === 0) return 'true';
 
   const chpasswdLines: string[] = [];
+  const createSteps: string[] = [];
+  const applySteps: string[] = [];
   const steps: string[] = [
     'set -e',
     'getent group nexus-vpn >/dev/null || groupadd nexus-vpn',
@@ -123,16 +164,12 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
       ? Math.max(0, Math.min(100, Math.floor(u.maxConnections)))
       : 2;
     const quotaBytes = Math.max(0, Math.floor(u.quotaBytes || 0));
-
-    let expireFlag = '-1';
-    if (u.expiresAt) {
-      const d = new Date(u.expiresAt);
-      if (!Number.isNaN(d.getTime())) {
-        expireFlag = d.toISOString().slice(0, 10);
-      }
-    }
+    const expireFlag = formatLinuxAccountExpiry(u.expiresAt);
 
     chpasswdLines.push(`${user}:${u.password}`);
+    createSteps.push(
+      `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -g nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -g nexus-vpn ${user}; fi`
+    );
 
     const metaB64 = Buffer.from(
       JSON.stringify({
@@ -145,9 +182,10 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
       'utf8'
     ).toString('base64');
 
-    steps.push(
-      `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -g nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -g nexus-vpn ${user}; fi`,
-      `chage -E ${expireFlag} ${user}`,
+    applySteps.push(
+      // chage interprets calendar dates in the invoking timezone. Pin UTC so the
+      // ceiling date computed by formatLinuxAccountExpiry matches exact UTC expiry.
+      `TZ=UTC chage -E ${expireFlag} ${user}`,
       u.locked
         ? `usermod -L ${user} && (pkill -9 -u ${user} || true)`
         : `usermod -U ${user} || true`,
@@ -159,7 +197,11 @@ export function buildBatchUserSyncScript(users: BatchSyncUserSpec[]): string {
   }
 
   const chpasswdB64 = Buffer.from(`${chpasswdLines.join('\n')}\n`, 'utf8').toString('base64');
+  // Apply password hashes before lock/expiry/metadata steps: chpasswd replaces the
+  // shadow hash, so a lock applied earlier would otherwise be silently undone.
+  steps.push(...createSteps);
   steps.push(`printf '%s' '${chpasswdB64}' | base64 -d | chpasswd`);
+  steps.push(...applySteps);
 
   return steps.join(' && ');
 }
@@ -252,17 +294,114 @@ export interface ParsedDropbearSession {
 const DROPBEAR_AUTH_LINE_RE =
   /dropbear\[(\d+)\]:\s*(?:password|pubkey)\s+auth succeeded for '([^']+)' from (\[?[0-9a-fA-F:.]+\]?):(\d+)/i;
 
+export const DROPBEAR_PRIMARY_FALLBACK_MARKER = '===NEXUS_DROPBEAR_NEEDS_AUTH_LOG===';
+export const DROPBEAR_ROOT_WORKER_MARKER = '===NEXUS_DROPBEAR_ROOT_WORKER===';
+
+export interface PrimaryProbeSession {
+  pid: number;
+  username: string;
+  clientIp: string;
+  protocol: 'openssh' | 'dropbear';
+}
+
+export interface PrimaryProbeResult {
+  sessions: PrimaryProbeSession[];
+  needsDropbearFallback: boolean;
+  rootDropbearWorkers: number;
+  invalidLines: number;
+  warnings: string[];
+}
+
+/**
+ * Parse the primary process+socket probe emitted by NodeExecutor. A missing
+ * peer address is kept empty (never fabricated as "Connected"), and any
+ * Dropbear worker without socket data requests the auth-log fallback path.
+ * Root-owned Dropbear workers are NEVER emitted as user sessions; they are
+ * counted as evidence that UID-based attribution/session mapping is unreliable.
+ */
+export function parsePrimarySessionProbe(output: string): PrimaryProbeResult {
+  const sessions: PrimaryProbeSession[] = [];
+  const seenPids = new Set<number>();
+  const warnings: string[] = [];
+  let needsDropbearFallback = false;
+  let rootDropbearWorkers = 0;
+  let invalidLines = 0;
+
+  for (const line of String(output || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed === DROPBEAR_PRIMARY_FALLBACK_MARKER) {
+      needsDropbearFallback = true;
+      continue;
+    }
+    if (trimmed === DROPBEAR_ROOT_WORKER_MARKER) {
+      rootDropbearWorkers += 1;
+      needsDropbearFallback = true;
+      continue;
+    }
+    const fields = trimmed.split('|');
+    if (fields.length !== 4) {
+      invalidLines += 1;
+      continue;
+    }
+    const [pidStr, username, rawIp, rawProtocol] = fields;
+    const pid = Number(pidStr);
+    if (!Number.isInteger(pid) || pid <= 1 || (rawProtocol !== 'openssh' && rawProtocol !== 'dropbear')) {
+      invalidLines += 1;
+      continue;
+    }
+    const protocol: 'openssh' | 'dropbear' = rawProtocol;
+    if (!username) {
+      if (protocol === 'dropbear') needsDropbearFallback = true;
+      invalidLines += 1;
+      continue;
+    }
+    if (!isValidLinuxUsername(username)) {
+      invalidLines += 1;
+      continue;
+    }
+    let clientIp = String(rawIp || '').trim();
+    if (clientIp.startsWith('[') && clientIp.endsWith(']')) clientIp = clientIp.slice(1, -1);
+    if (clientIp === 'Connected') clientIp = '';
+    if (protocol === 'dropbear' && !clientIp) needsDropbearFallback = true;
+    if (seenPids.has(pid)) continue;
+    seenPids.add(pid);
+    sessions.push({ pid, username, clientIp, protocol });
+  }
+
+  if (invalidLines > 0) warnings.push('invalid_probe_output');
+  return { sessions, needsDropbearFallback, rootDropbearWorkers, invalidLines, warnings };
+}
+
 /**
  * Correlate live Dropbear worker PIDs (`ppid > 1`, `comm === 'dropbear'`) with
  * recent Dropbear authentication logs to resolve real tunnel username and client IP.
+ * The fallback command includes the live process UID and a passwd user:uid map;
+ * a worker that is root-owned or whose UID does not match the authenticated
+ * username is never attributed to the user account.
  */
-export function parseDropbearSessions(
+export function parseDropbearFallback(
   psOutput: string,
-  authLogOutput: string
-): ParsedDropbearSession[] {
-  const livePids: number[] = [];
-  const seenLivePids = new Set<number>();
+  authLogOutput: string,
+  passwdOutput = ''
+): {
+  sessions: ParsedDropbearSession[];
+  rootWorkers: number;
+  uidMismatchWorkers: number;
+  unmappedWorkers: number;
+  observedWorkers: number;
+  authenticatedWorkers: number;
+} {
+  const uidByUser = new Map<string, number>();
+  for (const line of String(passwdOutput || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [user, uidStr] = trimmed.split(':');
+    const uid = Number(uidStr);
+    if (user && Number.isInteger(uid) && uid >= 0) uidByUser.set(user, uid);
+  }
 
+  const liveWorkers = new Map<number, { uid: number | null }>();
   for (const line of psOutput.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -270,17 +409,26 @@ export function parseDropbearSessions(
     if (parts.length < 3) continue;
     const pid = Number(parts[0]);
     const ppid = Number(parts[1]);
-    const comm = parts[2];
     if (!Number.isInteger(pid) || pid <= 1) continue;
     if (!Number.isInteger(ppid) || ppid <= 1) continue;
+    // Supported formats: "pid ppid comm" (legacy) and "pid ppid uid comm".
+    const hasUid = parts.length >= 4 && /^\d+$/.test(parts[2]);
+    const comm = hasUid ? parts[3] : parts[2];
+    const uid = hasUid ? Number(parts[2]) : null;
     if (comm !== 'dropbear') continue;
-    if (!seenLivePids.has(pid)) {
-      seenLivePids.add(pid);
-      livePids.push(pid);
-    }
+    if (!liveWorkers.has(pid)) liveWorkers.set(pid, { uid });
   }
 
-  if (livePids.length === 0) return [];
+  if (liveWorkers.size === 0) {
+    return {
+      sessions: [],
+      rootWorkers: 0,
+      uidMismatchWorkers: 0,
+      unmappedWorkers: 0,
+      observedWorkers: 0,
+      authenticatedWorkers: 0,
+    };
+  }
 
   const authByPid = new Map<number, { username: string; clientIp: string }>();
   for (const line of authLogOutput.split(/\r?\n/)) {
@@ -297,10 +445,36 @@ export function parseDropbearSessions(
   }
 
   const sessions: ParsedDropbearSession[] = [];
-  for (const pid of livePids) {
+  let rootWorkers = 0;
+  let uidMismatchWorkers = 0;
+  let unmappedWorkers = 0;
+  let authenticatedWorkers = 0;
+  for (const [pid, info] of liveWorkers) {
     const auth = authByPid.get(pid);
-    if (!auth) continue;
+    if (!auth) {
+      // Pre-auth workers are normally root-owned and have no auth log yet.
+      if (info.uid === 0) continue;
+      unmappedWorkers += 1;
+      continue;
+    }
     if (auth.username === 'root' || !isValidLinuxUsername(auth.username)) continue;
+    authenticatedWorkers += 1;
+    if (info.uid === 0) {
+      rootWorkers += 1;
+      continue;
+    }
+    if (info.uid !== null) {
+      const expectedUid = uidByUser.get(auth.username);
+      if (expectedUid === undefined || info.uid !== expectedUid) {
+        if (!uidByUser.size) {
+          // No passwd map supplied; still refuse root but flag unknown mismatch risk.
+          uidMismatchWorkers += 1;
+          continue;
+        }
+        uidMismatchWorkers += 1;
+        continue;
+      }
+    }
     sessions.push({
       pid,
       username: auth.username,
@@ -308,5 +482,140 @@ export function parseDropbearSessions(
       protocol: 'dropbear',
     });
   }
-  return sessions;
+  return {
+    sessions,
+    rootWorkers,
+    uidMismatchWorkers,
+    unmappedWorkers,
+    observedWorkers: liveWorkers.size,
+    authenticatedWorkers,
+  };
+}
+
+/** Backward-compatible array-only helper. */
+export function parseDropbearSessions(
+  psOutput: string,
+  authLogOutput: string,
+  passwdOutput = ''
+): ParsedDropbearSession[] {
+  return parseDropbearFallback(psOutput, authLogOutput, passwdOutput).sessions;
+}
+
+export type DropbearCompatStatus = 'reliable' | 'unreliable' | 'incomplete' | 'unknown';
+
+/** An empty/never-probed compatibility value is unknown, never confirmed reliable. */
+export function normalizeDropbearCompatStatus(raw: unknown): DropbearCompatStatus {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (value === 'reliable' || value === 'unreliable' || value === 'incomplete') return value;
+  return 'unknown';
+}
+
+export interface LimitedAccountLike {
+  quota_bytes?: number | null;
+  max_connections?: number | null;
+  expiry_mode?: string | null;
+}
+
+/**
+ * A restricted account whose quota/expiry/connection limits depend on reliable
+ * account-level attribution and stop verification. Only fully unlimited
+ * accounts (quota=0, max_connections=0, expiry_mode=unlimited) are not limited.
+ */
+export function isLimitedVpnAccount(account: LimitedAccountLike): boolean {
+  const quota = Number(account?.quota_bytes || 0);
+  if (Number.isFinite(quota) && quota > 0) return true;
+  const expiryMode = String(account?.expiry_mode ?? 'fixed').trim().toLowerCase();
+  if (expiryMode !== 'unlimited') return true;
+  const maxConn =
+    account?.max_connections === null || account?.max_connections === undefined
+      ? 2
+      : Number(account.max_connections);
+  return !Number.isFinite(maxConn) || maxConn > 0;
+}
+
+/**
+ * User-facing recommendation decision for Dropbear.
+ * - Only `reliable` is treated as confirmed compatibility.
+ * - For limited accounts, unknown/incomplete/unreliable are not offered.
+ * - For fully unlimited accounts, explicit unreliable/incomplete remain hidden;
+ *   unknown preserves the prior behavior while still being reported as unknown.
+ */
+export function isDropbearOfferedForAccount(
+  account: LimitedAccountLike,
+  compatStatus: unknown
+): boolean {
+  const status = normalizeDropbearCompatStatus(compatStatus);
+  if (status === 'reliable') return true;
+  if (status === 'unknown') return !isLimitedVpnAccount(account);
+  return false;
+}
+
+export interface DropbearCapabilityEvidence {
+  rootWorkers?: number;
+  uidMismatchWorkers?: number;
+  unmappedWorkers?: number;
+  authLogUnavailable?: boolean;
+}
+
+export interface DropbearCompatibilityDecision {
+  status: 'reliable' | 'unreliable' | 'incomplete';
+  trafficAttribution: 'reliable' | 'unreliable' | 'unknown';
+  sessionMapping: 'reliable' | 'unreliable' | 'unknown';
+  recommended: boolean;
+  reasonCode: string;
+}
+
+/**
+ * Documented, testable Dropbear compatibility decision.
+ *
+ * Account-level quota accounting relies on the tunnel process running with the
+ * VPN user's own UID (`meta skuid` / `iptables owner`), and session visibility
+ * relies on mapping the same UID to the authenticated account. When a Dropbear
+ * configuration leaves authenticated forwarding workers running as root, all
+ * traffic is owned by UID 0 and cannot be attributed to any VPN user safely;
+ * mapping those workers back to users via auth logs would also attribute a
+ * root system process to a user and must not be done. In that case Dropbear is
+ * reported as unreliable, not recommended by default, and no service/admin
+ * setting is changed automatically.
+ */
+export function evaluateDropbearCompatibility(
+  evidence: DropbearCapabilityEvidence
+): DropbearCompatibilityDecision {
+  const rootWorkers = Math.max(0, Number(evidence.rootWorkers || 0));
+  const uidMismatch = Math.max(0, Number(evidence.uidMismatchWorkers || 0));
+  const unmapped = Math.max(0, Number(evidence.unmappedWorkers || 0));
+  if (rootWorkers > 0) {
+    return {
+      status: 'unreliable',
+      trafficAttribution: 'unreliable',
+      sessionMapping: 'unreliable',
+      recommended: false,
+      reasonCode: 'dropbear_worker_runs_as_root',
+    };
+  }
+  if (uidMismatch > 0) {
+    return {
+      status: 'unreliable',
+      trafficAttribution: 'unknown',
+      sessionMapping: 'unreliable',
+      recommended: false,
+      reasonCode: 'dropbear_uid_mismatch',
+    };
+  }
+  if (unmapped > 0 || evidence.authLogUnavailable) {
+    return {
+      status: 'incomplete',
+      trafficAttribution: 'unknown',
+      sessionMapping: 'unknown',
+      recommended: false,
+      reasonCode: unmapped > 0 ? 'dropbear_session_mapping_unmapped' : 'dropbear_auth_log_unavailable',
+    };
+  }
+  return {
+    status: 'reliable',
+    trafficAttribution: 'reliable',
+    sessionMapping: 'reliable',
+    recommended: true,
+    reasonCode: 'dropbear_uid_attribution_ok',
+  };
 }

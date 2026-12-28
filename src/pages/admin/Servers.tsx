@@ -11,6 +11,7 @@ import { NodeProtocolsModal } from '../../components/servers/NodeProtocolsModal'
 import { NodeLogsModal } from '../../components/servers/NodeLogsModal';
 import { Link } from 'react-router-dom';
 import { protocolHint } from '../../lib/protocols';
+import { dropbearAdminWarning, normalizeDropbearCompatStatus } from '../../lib/dropbear';
 import { apiRequest } from '../../lib/api';
 import { localizeApiError } from '../../lib/errors';
 import { ControlPlaneKeyInfo, Server } from '../../types';
@@ -411,6 +412,35 @@ export function AdminServers() {
                   <div className="text-xs text-rose-700 dark:text-rose-400 bg-rose-500/5 border border-rose-500/20 rounded-lg px-3 py-2 flex items-center gap-2">
                     <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">{localizeApiError(srv.lastError, undefined, lang)}</span>
+                  </div>
+                )}
+
+                {(srv.dropbearCompat === 'unreliable' ||
+                  srv.dropbearCompat === 'incomplete' ||
+                  (srv.enableDropbear && normalizeDropbearCompatStatus(srv.dropbearCompat) === 'unknown')) &&
+                  (() => {
+                    const warning = dropbearAdminWarning(srv.dropbearCompat, srv.dropbearCompatReason, lang);
+                    return warning ? (
+                      <div className="text-xs text-amber-800 dark:text-amber-300 bg-amber-500/5 border border-amber-500/25 rounded-lg px-3 py-2 flex items-start gap-2 leading-relaxed">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{warning}</span>
+                      </div>
+                    ) : null;
+                  })()}
+                {(srv.sessionsStatus === 'incomplete' || srv.trafficStatus === 'incomplete') && (
+                  <div className="text-xs text-amber-800 dark:text-amber-300 bg-amber-500/5 border border-amber-500/25 rounded-lg px-3 py-2 flex items-start gap-2 leading-relaxed">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      {lang === 'fa'
+                        ? `داده‌های ناقص نود: ${[
+                            srv.sessionsStatus === 'incomplete' ? `نشست (${srv.sessionsReason || 'نامشخص'})` : '',
+                            srv.trafficStatus === 'incomplete' ? `مصرف (${srv.trafficReason || 'نامشخص'})` : '',
+                          ].filter(Boolean).join('، ')}. آخرین مقادیر حفظ شده‌اند و صفر قطعی گزارش نمی‌شوند.`
+                        : `Incomplete node data: ${[
+                            srv.sessionsStatus === 'incomplete' ? `sessions (${srv.sessionsReason || 'unknown'})` : '',
+                            srv.trafficStatus === 'incomplete' ? `usage (${srv.trafficReason || 'unknown'})` : '',
+                          ].filter(Boolean).join(', ')}. Last known values were preserved and are not reported as definite zero.`}
+                    </span>
                   </div>
                 )}
 

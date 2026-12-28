@@ -358,8 +358,18 @@ export function AdminSettings() {
     if (!pendingBackup || busy) return;
     setBusy(true);
     try {
-      await restoreBackup(pendingBackup.data);
+      const result = await restoreBackup(pendingBackup.data);
       setPendingBackup(null);
+      if (result.sync && !result.sync.complete) {
+        notify(fa
+          ? 'داده‌ها بازیابی شدند. تعداد عملیات در انتظار همگام‌سازی با سرورها ' + result.sync.remaining + ' است.'
+          : 'Data restored. Pending server sync operations: ' + result.sync.remaining, 'info');
+        return;
+      }
+      if (result.warnings?.length) {
+        notify(fa ? 'بازیابی با هشدار انجام شد. وضعیت سرورها را بررسی کنید.' : 'Restored with warnings. Review server status.', 'info');
+        return;
+      }
       notify(lang === 'fa' ? 'بکاپ با موفقیت بازیابی شد.' : 'Database backup restored.');
     } catch (err: any) {
       notify(errorFallback('بازیابی بکاپ ناموفق بود.', 'Backup restore failed.', err), 'error');

@@ -94,7 +94,7 @@ export function getDb(): DatabaseSync {
       ws_port INTEGER NOT NULL DEFAULT 80,
       stunnel_port INTEGER NOT NULL DEFAULT 444,
       udpgw_port INTEGER NOT NULL DEFAULT 7300,
-      enable_dropbear INTEGER NOT NULL DEFAULT 1,
+      enable_dropbear INTEGER NOT NULL DEFAULT 0,
       enable_ws INTEGER NOT NULL DEFAULT 1,
       enable_stunnel INTEGER NOT NULL DEFAULT 1,
       enable_udpgw INTEGER NOT NULL DEFAULT 1,
@@ -230,7 +230,7 @@ export function getDb(): DatabaseSync {
       ws_port INTEGER NOT NULL DEFAULT 80,
       stunnel_port INTEGER NOT NULL DEFAULT 444,
       udpgw_port INTEGER NOT NULL DEFAULT 7300,
-      enable_dropbear INTEGER NOT NULL DEFAULT 1,
+      enable_dropbear INTEGER NOT NULL DEFAULT 0,
       enable_ws INTEGER NOT NULL DEFAULT 1,
       enable_stunnel INTEGER NOT NULL DEFAULT 1,
       enable_udpgw INTEGER NOT NULL DEFAULT 1,
@@ -251,10 +251,46 @@ export function getDb(): DatabaseSync {
       last_error TEXT NOT NULL DEFAULT '',
       next_retry_at TEXT NOT NULL,
       created_at TEXT NOT NULL,
-      UNIQUE(server_id, username),
-      FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+      UNIQUE(server_id, username)
     );
   `);
+
+  // Keep pending sync work durable even if a node row is deleted or restored with a
+  // different numeric ID. Older schemas declared ON DELETE CASCADE on this table.
+  const syncQueueFks = dbInstance.prepare('PRAGMA foreign_key_list(node_sync_queue)').all() as Array<{
+    table?: string;
+  }>;
+  if (syncQueueFks.some(fk => fk.table === 'servers')) {
+    try {
+      dbInstance.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE node_sync_queue_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          server_id INTEGER NOT NULL,
+          action TEXT NOT NULL,
+          user_id INTEGER,
+          username TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT NOT NULL DEFAULT '',
+          next_retry_at TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(server_id, username)
+        );
+        INSERT INTO node_sync_queue_v2 (id, server_id, action, user_id, username, attempts, last_error, next_retry_at, created_at)
+          SELECT id, server_id, action, user_id, username, attempts, last_error, next_retry_at, created_at FROM node_sync_queue;
+        DROP TABLE node_sync_queue;
+        ALTER TABLE node_sync_queue_v2 RENAME TO node_sync_queue;
+        COMMIT;
+      `);
+    } catch (err) {
+      try {
+        dbInstance.exec('ROLLBACK;');
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
 
   // Safe idempotent column migrations for multi-node health, latency, host key pinning & live enrollment status
   const serverColumnMigrations: Array<[string, string]> = [
@@ -266,6 +302,13 @@ export function getDb(): DatabaseSync {
     ['cooldown_until', 'TEXT'],
     ['traffic_checked_at', 'TEXT'],
     ['sessions_checked_at', 'TEXT'],
+    ['sessions_status', "TEXT NOT NULL DEFAULT ''"],
+    ['sessions_reason', "TEXT NOT NULL DEFAULT ''"],
+    ['traffic_status', "TEXT NOT NULL DEFAULT ''"],
+    ['traffic_reason', "TEXT NOT NULL DEFAULT ''"],
+    ['dropbear_compat', "TEXT NOT NULL DEFAULT ''"],
+    ['dropbear_compat_reason', "TEXT NOT NULL DEFAULT ''"],
+    ['capabilities_checked_at', 'TEXT'],
   ];
   for (const [col, def] of serverColumnMigrations) {
     if (!tableHasColumn(dbInstance, 'servers', col)) {
@@ -275,7 +318,7 @@ export function getDb(): DatabaseSync {
 
   const enrollmentColumnMigrations: Array<[string, string]> = [
     ['enrolled_server_id', 'INTEGER'],
-    ['enable_dropbear', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enable_dropbear', 'INTEGER NOT NULL DEFAULT 0'],
     ['enable_ws', 'INTEGER NOT NULL DEFAULT 1'],
     ['enable_stunnel', 'INTEGER NOT NULL DEFAULT 1'],
     ['enable_udpgw', 'INTEGER NOT NULL DEFAULT 1'],
@@ -287,12 +330,38 @@ export function getDb(): DatabaseSync {
     }
   }
 
-  if (!tableHasColumn(dbInstance, 'users', 'sub_enabled')) {
-    dbInstance.exec('ALTER TABLE users ADD COLUMN sub_enabled INTEGER NOT NULL DEFAULT 1');
+  const userColumnMigrations: Array<[string, string]> = [
+    ['sub_enabled', 'INTEGER NOT NULL DEFAULT 1'],
+    ['enforcement_nodes', "TEXT NOT NULL DEFAULT '[]'"],
+    ['enforcement_status', "TEXT NOT NULL DEFAULT ''"],
+    ['enforcement_reason', "TEXT NOT NULL DEFAULT ''"],
+    ['enforcement_checked_at', 'TEXT'],
+    ['enforcement_confirmed_count', 'INTEGER NOT NULL DEFAULT 0'],
+    ['enforcement_total_nodes', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [col, def] of userColumnMigrations) {
+    if (!tableHasColumn(dbInstance, 'users', col)) {
+      dbInstance.exec(`ALTER TABLE users ADD COLUMN ${col} ${def}`);
+    }
   }
 
   // High-throughput production indexes
   dbInstance.exec(`
+    CREATE TRIGGER IF NOT EXISTS reset_user_enforcement
+    AFTER UPDATE OF status, group_id ON users
+    WHEN NEW.status IS NOT OLD.status OR NEW.group_id IS NOT OLD.group_id
+    BEGIN
+      UPDATE users SET enforcement_nodes='[]', enforcement_status='', enforcement_reason='',
+        enforcement_checked_at=NULL, enforcement_confirmed_count=0, enforcement_total_nodes=0
+      WHERE id=NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS reset_group_enforcement
+    AFTER UPDATE OF server_ids ON groups WHEN NEW.server_ids IS NOT OLD.server_ids
+    BEGIN
+      UPDATE users SET enforcement_nodes='[]', enforcement_status='', enforcement_reason='',
+        enforcement_checked_at=NULL, enforcement_confirmed_count=0, enforcement_total_nodes=0
+      WHERE group_id=NEW.id;
+    END;
     CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id);
     CREATE INDEX IF NOT EXISTS idx_users_status ON users(status);
     CREATE INDEX IF NOT EXISTS idx_users_expires_at ON users(expires_at);
@@ -335,7 +404,7 @@ export function getDb(): DatabaseSync {
     const now = new Date().toISOString();
     const defaultServices = JSON.stringify({
       openssh: 'active',
-      dropbear: 'active',
+      dropbear: 'inactive',
       udpgw: 'active',
       ws: 'active',
       stunnel: 'active',
@@ -365,7 +434,7 @@ export function getDb(): DatabaseSync {
       wsPort,
       stunnelPort,
       udpgwPort,
-      1,
+      0,
       1,
       1,
       1,

@@ -150,6 +150,15 @@ function serializeServer(row: any, pendingSyncCount = 0) {
     statsHistory: safeParseJsonArray(row.stats_history),
     servicesStatus: safeParseJsonObject(row.services_status),
     lastCheckedAt: row.last_checked_at,
+    sessionsCheckedAt: row.sessions_checked_at || null,
+    sessionsStatus: row.sessions_status || '',
+    sessionsReason: row.sessions_reason || '',
+    trafficCheckedAt: row.traffic_checked_at || null,
+    trafficStatus: row.traffic_status || '',
+    trafficReason: row.traffic_reason || '',
+    dropbearCompat: row.dropbear_compat || '',
+    dropbearCompatReason: row.dropbear_compat_reason || '',
+    capabilitiesCheckedAt: row.capabilities_checked_at || null,
     createdAt: row.created_at,
   };
 }
@@ -335,7 +344,7 @@ router.post('/enroll/token', requireAdmin, (req, res) => {
     wsPort = 80,
     stunnelPort = 444,
     udpgwPort = 7300,
-    enableDropbear = true,
+    enableDropbear = false,
     enableWs = true,
     enableStunnel = true,
     enableUdpGw = true,
@@ -485,7 +494,7 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
     wsPort = 80,
     stunnelPort = 444,
     udpgwPort = 7300,
-    enableDropbear = true,
+    enableDropbear,
     enableWs = true,
     enableStunnel = true,
     enableUdpGw = true,
@@ -522,8 +531,18 @@ router.post('/bootstrap-ssh', requireAdmin, async (req, res) => {
     return;
   }
 
+  // New nodes default Dropbear off; when re-bootstrapping an existing node,
+  // preserve its current Dropbear flag unless the request explicitly sets it.
+  const existingBootstrapServer = getDb()
+    .prepare('SELECT enable_dropbear FROM servers WHERE ip = ?')
+    .get(cleanIp) as { enable_dropbear?: number } | undefined;
   const protocolFlags = {
-    enableDropbear: Boolean(enableDropbear),
+    enableDropbear:
+      enableDropbear === undefined
+        ? existingBootstrapServer
+          ? Boolean(existingBootstrapServer.enable_dropbear)
+          : false
+        : Boolean(enableDropbear),
     enableWs: Boolean(enableWs),
     enableStunnel: Boolean(enableStunnel),
     enableUdpGw: Boolean(enableUdpGw),
@@ -1068,7 +1087,7 @@ router.post('/', requireAdmin, async (req, res) => {
     wsPort = 80,
     stunnelPort = 444,
     udpgwPort = 7300,
-    enableDropbear = true,
+    enableDropbear = false,
     enableWs = true,
     enableStunnel = true,
     enableUdpGw = true,
@@ -1312,7 +1331,8 @@ router.delete('/:id', requireAdmin, (req, res) => {
 
   nodeExecutor.dispose(serverId);
   runInTransaction(() => {
-    db.prepare('DELETE FROM node_sync_queue WHERE server_id = ?').run(serverId);
+    // Pending sync jobs are intentionally retained (no ON DELETE CASCADE): an admin
+    // must not lose queued lock/sync work merely because a node record is removed.
     db.prepare('DELETE FROM servers WHERE id = ?').run(serverId);
 
     // Remove deleted server ID from any node groups

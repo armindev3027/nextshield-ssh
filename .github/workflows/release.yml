@@ -1,0 +1,145 @@
+name: Release Artifact
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Verified Release Artifact
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify shell scripts & embedded Python
+        run: |
+          bash -n scripts/install-panel.sh
+          bash -n scripts/setup-node.sh
+          bash -n scripts/nextshield-ops.sh
+          bash -n scripts/build-release-artifact.sh
+          if grep -Pl '\r' scripts/install-panel.sh scripts/setup-node.sh scripts/nextshield-ops.sh scripts/build-release-artifact.sh; then
+            echo "CRLF line endings detected in shell scripts!" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import py_compile, re, tempfile, pathlib
+          text = pathlib.Path("scripts/setup-node.sh").read_text(encoding="utf-8")
+          for marker in ("PYEOF", "AGENTEOF"):
+              m = re.search(rf"cat <<'{marker}' > [^\n]+\n(.*?)\n{marker}\n", text, re.S)
+              assert m, f"Missing embedded Python heredoc {marker}"
+              with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+                  tmp.write(m.group(1))
+                  tmp_path = tmp.name
+              py_compile.compile(tmp_path, doraise=True)
+              pathlib.Path(tmp_path).unlink(missing_ok=True)
+          print("Embedded Python scripts compiled cleanly.")
+          PY
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Run regression test suite
+        run: npm test
+
+      - name: Production build
+        run: npm run build
+
+      - name: Build deterministic release artifact
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="v${RAW_TAG#v}"
+          COMMIT="$(git rev-parse HEAD)"
+          test "$(git rev-parse "refs/tags/${TAG}^{commit}")" = "${COMMIT}"
+          EPOCH="$(git log -1 --format=%ct)"
+          SOURCE_DATE_EPOCH="${EPOCH}" bash scripts/build-release-artifact.sh \
+            --out-dir release-out \
+            --tag "${TAG}" \
+            --commit "${COMMIT}" \
+            --arch x64
+
+      - name: Smoke-test extracted release artifact (runtime only, no dev deps)
+        run: |
+          set -euo pipefail
+          ARTIFACT="$(ls release-out/nextshield-ssh-*-linux-x64.tar.gz)"
+          SHA_FILE="${ARTIFACT}.sha256"
+          (cd release-out && sha256sum -c "$(basename "${SHA_FILE}")")
+          TMP="$(mktemp -d)"
+          trap 'kill "${SERVER_PID:-0}" 2>/dev/null || true; rm -rf "${TMP}"' EXIT
+          mkdir -p "${TMP}/app" "${TMP}/data"
+          tar -xzf "${ARTIFACT}" -C "${TMP}/app"
+          (
+            cd "${TMP}/app"
+            NODE_ENV=production PORT=39126 HOST=127.0.0.1 \
+              VAULT_SECRET=ci-release-smoke-vault-secret-123456 \
+              NEXTSHIELD_DATA_DIR="${TMP}/data" \
+              node dist/server.cjs
+          ) &
+          SERVER_PID=$!
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:39126/api/auth/status | grep -q "needsBootstrap"; then
+              curl -fsSI http://127.0.0.1:39126/api/auth/status | grep -iq "x-frame-options: DENY"
+              if curl -fsS http://127.0.0.1:39126/server.cjs | grep -q "node:sqlite"; then
+                echo "SECURITY FAIL: /server.cjs exposed from release artifact!" >&2
+                exit 1
+              fi
+              curl -fsS http://127.0.0.1:39126/ | grep -qi "<!doctype html"
+              echo "Release artifact runtime smoke test passed."
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "Release artifact server failed to become ready." >&2
+          exit 1
+
+      - name: Publish experimental GitHub prerelease assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="v${RAW_TAG#v}"
+          if state="$(gh release view "${TAG}" --json isPrerelease --jq '.isPrerelease')"; then
+            if [ "${state}" != true ]; then
+              echo "Refusing to overwrite a non-prerelease. Use a new experimental tag." >&2
+              exit 1
+            fi
+            gh release upload "${TAG}" "release-out/nextshield-ssh-${TAG}-linux-x64.tar.gz" \
+              "release-out/nextshield-ssh-${TAG}-linux-x64.tar.gz.sha256" \
+              "release-out/nextshield-ssh-${TAG}-release.json" --clobber
+          else
+            gh release create "${TAG}" \
+              "release-out/nextshield-ssh-${TAG}-linux-x64.tar.gz" \
+              "release-out/nextshield-ssh-${TAG}-linux-x64.tar.gz.sha256" \
+              "release-out/nextshield-ssh-${TAG}-release.json" \
+              --verify-tag --prerelease --latest=false \
+              --title "NextShield SSH ${TAG} (Experimental)" --generate-notes
+          fi

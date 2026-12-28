@@ -1,3 +1,4 @@
+import { currentObservationEpoch } from '../services/Traffic';
 import { Router } from 'express';
 import { getConfig } from '../config';
 import { addSystemLog, getDb, runInTransaction } from '../db';
@@ -5,6 +6,8 @@ import { isValidPid, safeParseNumberArray } from '../validators';
 import { requireAdmin } from '../middleware/auth';
 import { ClusterSessionItem, evaluateClusterSessionLimits } from '../domain/rules';
 import { nodeExecutor, runWithConcurrency, ServerRecord } from '../services/NodeExecutor';
+import { activateFirstConnections } from '../services/FirstConnect';
+import { sanitizeReasonCode } from '../services/Enforcement';
 
 const router = Router();
 
@@ -12,13 +15,19 @@ function listSerializedSessions() {
   const db = getDb();
   const rows = db
     .prepare(`
-      SELECT s.*, u.name as user_name, srv.name as server_name
+      SELECT s.*, u.name as user_name, srv.name as server_name,
+             srv.sessions_checked_at, srv.sessions_status, srv.sessions_reason
       FROM sessions s
       LEFT JOIN users u ON u.id = s.user_id
       LEFT JOIN servers srv ON srv.id = s.server_id
       ORDER BY s.started_at DESC
     `)
     .all() as any[];
+  const freshThreshold = Date.now() - 90_000;
+  const isFresh = (value: unknown) => {
+    const ms = Date.parse(String(value || ''));
+    return Number.isFinite(ms) && ms >= freshThreshold;
+  };
 
   return rows.map(r => ({
     id: r.id,
@@ -32,7 +41,17 @@ function listSerializedSessions() {
     protocol: r.protocol,
     startedAt: r.started_at,
     bytesUsed: r.bytes_used,
+    stale: !isFresh(r.sessions_checked_at) || (r.sessions_status && r.sessions_status !== 'ok'),
+    sessionsStatus: r.sessions_status || '',
+    sessionsReason: r.sessions_reason || '',
   }));
+}
+
+function markServerSessionsIncomplete(serverId: number, reasonCode: string): void {
+  const safe = sanitizeReasonCode(reasonCode, 'session_probe_incomplete');
+  getDb()
+    .prepare("UPDATE servers SET sessions_checked_at = NULL, sessions_status = 'incomplete', sessions_reason = ? WHERE id = ?")
+    .run(safe, serverId);
 }
 
 // Strictly read-only session listing
@@ -49,6 +68,7 @@ router.get('/', requireAdmin, (_req, res) => {
 router.post('/refresh', requireAdmin, async (_req, res) => {
   try {
     const db = getDb();
+    const epoch = currentObservationEpoch();
     const allServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
     const allowLocal = nodeExecutor.isHostExecutionEnabled() || getConfig().sandboxMode;
     const servers = allServers.filter(s => s.mode !== 'local' || allowLocal);
@@ -70,22 +90,57 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
       const clusterSessions: ClusterSessionItem[] = [];
 
       await runWithConcurrency(servers, 6, async server => {
-        const { sessions, sandbox, ok } = await nodeExecutor.readLiveSessions(server);
-        if (sandbox || ok === false) return;
-        polledServerIds.push(server.id);
-        for (const s of sessions) {
-          clusterSessions.push({
-            serverId: server.id,
-            serverName: server.name,
-            username: s.username,
-            pid: s.pid,
-            clientIp: s.clientIp,
-            protocol: s.protocol,
-            startedAt: s.startedAt,
-          });
+        try {
+          const result = await nodeExecutor.readLiveSessions(server);
+          if (result.sandbox) return;
+          if (result.dropbearCompatibility) {
+            const reason = sanitizeReasonCode(result.dropbearCompatibility.reasonCode, 'dropbear_compatibility_unknown');
+            db.prepare(
+              'UPDATE servers SET dropbear_compat = ?, dropbear_compat_reason = ?, capabilities_checked_at = ? WHERE id = ?'
+            ).run(result.dropbearCompatibility.status, reason, new Date().toISOString(), server.id);
+            if (result.dropbearCompatibility.status !== 'reliable') {
+              addSystemLog(
+                'warn',
+                'capabilities',
+                `Dropbear compatibility on node '${server.name}' is ${result.dropbearCompatibility.status} (reason=${reason}). ` +
+                  'Quota enforcement and disconnection may not be verifiable; Dropbear is not recommended by default and no service, access or firewall was changed automatically.'
+              );
+            }
+          }
+          if (result.ok === false) {
+            markServerSessionsIncomplete(server.id, 'session_probe_failed');
+            return;
+          }
+          const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+          if (result.incomplete === true || result.reliable === false || warnings.length > 0) {
+            const reason = sanitizeReasonCode(warnings[0] || 'session_probe_incomplete', 'session_probe_incomplete');
+            markServerSessionsIncomplete(server.id, reason);
+            addSystemLog(
+              'warn',
+              'sessions',
+              `Session probe incomplete on '${server.name}' (reason=${reason}). Last known sessions were kept and marked stale.`
+            );
+            return;
+          }
+          polledServerIds.push(server.id);
+          for (const s of result.sessions) {
+            clusterSessions.push({
+              serverId: server.id,
+              serverName: server.name,
+              username: s.username,
+              pid: s.pid,
+              clientIp: s.clientIp,
+              protocol: s.protocol,
+              startedAt: s.startedAt,
+            });
+          }
+        } catch (err) {
+          console.error(`[POST /api/sessions/refresh] probe failed for '${server.name}':`, err);
+          markServerSessionsIncomplete(server.id, 'session_probe_failed');
         }
       });
 
+      if (epoch !== currentObservationEpoch()) return res.status(409).json({ error: 'Database restored. Refresh sessions again.' });
       if (polledServerIds.length > 0) {
         // Preserve existing started_at for already-active sessions across manual refresh
         const existingSessionStarts = new Map<string, string>();
@@ -111,6 +166,7 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
         const { kept, excess } = evaluateClusterSessionLimits(clusterSessions, maxConnByUser);
 
         await runWithConcurrency(excess, 6, async ex => {
+          if (epoch !== currentObservationEpoch()) return;
           const srv = serverMap.get(ex.serverId);
           if (!srv) return;
           await nodeExecutor.killPid(srv, ex.pid);
@@ -121,29 +177,23 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
           );
         });
 
+        if (epoch !== currentObservationEpoch()) return res.status(409).json({ error: 'Database restored. Refresh sessions again.' });
         runInTransaction(() => {
           const delStmt = db.prepare('DELETE FROM sessions WHERE server_id = ?');
           for (const srvId of polledServerIds) {
             delStmt.run(srvId);
-            db.prepare('UPDATE servers SET sessions_checked_at = ? WHERE id = ?').run(new Date().toISOString(), srvId);
+            db.prepare(
+              "UPDATE servers SET sessions_checked_at = ?, sessions_status = 'ok', sessions_reason = '' WHERE id = ?"
+            ).run(new Date().toISOString(), srvId);
           }
 
           const insertSess = db.prepare(`
             INSERT OR REPLACE INTO sessions (id, user_id, username, server_id, client_ip, pid, protocol, started_at, bytes_used)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
           `);
-          const updateFirstConnect = db.prepare('UPDATE users SET first_connected_at = ?, expires_at = ? WHERE id = ?');
 
           for (const s of kept) {
             const matchedUser = userMap.get(s.username);
-            if (matchedUser && matchedUser.expiry_mode === 'first_connect' && !matchedUser.first_connected_at) {
-              const nowIso = new Date().toISOString();
-              const expIso = new Date(Date.now() + matchedUser.expiry_days * 24 * 60 * 60 * 1000).toISOString();
-              updateFirstConnect.run(nowIso, expIso, matchedUser.id);
-              matchedUser.first_connected_at = nowIso;
-              addSystemLog('info', 'users', `First connection detected for '${s.username}'; expiry set to ${expIso.slice(0, 10)}.`);
-            }
-
             insertSess.run(
               `${s.serverId}-${s.pid}`,
               matchedUser?.id ?? null,
@@ -156,6 +206,10 @@ router.post('/refresh', requireAdmin, async (_req, res) => {
             );
           }
         });
+
+        if (kept.length > 0) {
+          await activateFirstConnections(kept.map(s => s.username));
+        }
       }
     }
 

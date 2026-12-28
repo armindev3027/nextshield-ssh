@@ -106,6 +106,38 @@ export function AdminDashboard() {
         </div>
       )}
 
+      {overview &&
+        ((overview.unconfirmedRestrictions || 0) > 0 ||
+          (overview.nodeCapabilityWarnings || 0) > 0 ||
+          (overview.incompleteNodeCounters || 0) > 0) && (
+          <div className="flex items-start gap-3 px-4 py-3 rounded-xl border border-rose-500/30 bg-rose-500/5 text-xs text-rose-800 dark:text-rose-300">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <div className="space-y-1 leading-relaxed">
+              {(overview.unconfirmedRestrictions || 0) > 0 && (
+                <p>
+                  {lang === 'fa'
+                    ? `${overview.unconfirmedRestrictions} محدودیت کاربر تأییدنشده یا نامشخص است؛ موفقیت فرمان قفل به معنی توقف قطعی انتقال نیست. علت را در «کاربران» و «لاگ‌ها» ببینید.`
+                    : `${overview.unconfirmedRestrictions} user restriction(s) are unconfirmed or unknown; lock command success is not proof that traffic stopped. Review reasons in Clients and Logs.`}
+                </p>
+              )}
+              {(overview.nodeCapabilityWarnings || 0) > 0 && (
+                <p>
+                  {lang === 'fa'
+                    ? `${overview.nodeCapabilityWarnings} نود هشدار یا وضعیت تأییدنشدهٔ سازگاری Dropbear دارند (انتساب ترافیک/نشست نامطمئن یا نامعلوم؛ ممکن است سهمیه و قطع اتصال قابل تأیید نباشد). سرویس، دسترسی‌ها و فایروال خودکار تغییر نکرده‌اند؛ در «سرورها» بررسی کنید.`
+                    : `${overview.nodeCapabilityWarnings} node(s) have a Dropbear compatibility warning or unverified status (unreliable or unknown traffic/session attribution; quota or disconnection may not be verifiable). Services, access and firewall were not changed automatically; review in Servers.`}
+                </p>
+              )}
+              {(overview.incompleteNodeCounters || 0) > 0 && (
+                <p>
+                  {lang === 'fa'
+                    ? `${overview.incompleteNodeCounters} نود داده‌های ناقص مصرف/نشست دارند؛ آخرین مقادیر حفظ شده و به‌عنوان قطعی صفر گزارش نشده‌اند.`
+                    : `${overview.incompleteNodeCounters} node(s) report incomplete usage/session data; last known values were preserved and are not reported as definite zero.`}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
       {overview && (overview.pendingSyncCount || 0) > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-800 dark:text-amber-300">
           <div className="flex items-center gap-2.5">

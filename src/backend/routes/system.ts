@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { addSystemLog, getAllSettings, getDb, getPublicBranding, runInTransaction } from '../db';
-import { isVaultSecretConfigured } from '../crypto';
+import { isVaultSecretConfigured, tryDecryptSecret } from '../crypto';
 import { INTERNAL_SETTING_KEYS, validateAndNormalizeBackupPayload } from '../domain/backup';
+import { buildRestoreReconcilePlan } from '../domain/restoreReconcile';
 import { isValidIpAddress, sanitizeSafeContactUrl, sanitizeText } from '../validators';
 import { requireAdmin } from '../middleware/auth';
 import { nodeExecutor, ServerRecord } from '../services/NodeExecutor';
+import { processPendingSyncQueue } from '../services/SyncQueue';
+import { invalidateTrafficSampleState } from '../services/Traffic';
 
 const router = Router();
 
@@ -17,6 +20,21 @@ router.get('/overview', requireAdmin, (_req, res) => {
     const sessionsCount = (db.prepare('SELECT COUNT(*) as cnt FROM sessions').get() as { cnt: number }).cnt;
     const errorLogsCount = (db.prepare("SELECT COUNT(*) as cnt FROM logs WHERE level = 'error'").get() as { cnt: number }).cnt;
     const pendingSyncCount = (db.prepare('SELECT COUNT(*) as cnt FROM node_sync_queue').get() as { cnt: number }).cnt;
+    const unconfirmedRestrictions = (
+      db.prepare(
+        "SELECT COUNT(*) as cnt FROM users WHERE enforcement_status != '' AND enforcement_status != 'confirmed'"
+      ).get() as { cnt: number }
+    ).cnt;
+    const nodeCapabilityWarnings = (
+      db.prepare(
+        "SELECT COUNT(*) as cnt FROM servers WHERE dropbear_compat = 'unreliable' OR dropbear_compat = 'incomplete' OR (enable_dropbear = 1 AND (dropbear_compat IS NULL OR dropbear_compat = '' OR dropbear_compat = 'unknown'))"
+      ).get() as { cnt: number }
+    ).cnt;
+    const incompleteNodeCounters = (
+      db.prepare(
+        "SELECT COUNT(*) as cnt FROM servers WHERE sessions_status = 'incomplete' OR traffic_status = 'incomplete'"
+      ).get() as { cnt: number }
+    ).cnt;
 
     const now = Date.now();
     const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
@@ -61,6 +79,9 @@ router.get('/overview', requireAdmin, (_req, res) => {
       hostExecutionEnabled: nodeExecutor.isHostExecutionEnabled(),
       vaultSecretConfigured: isVaultSecretConfigured(),
       pendingSyncCount,
+      unconfirmedRestrictions,
+      nodeCapabilityWarnings,
+      incompleteNodeCounters,
       totalServers: servers.length,
       onlineServers: servers.filter(s => s.status === 'online').length,
       totalUsers: users.length,
@@ -316,7 +337,7 @@ router.get('/backup/export', requireAdmin, (_req, res) => {
 });
 
 // Restore structured database backup atomically with strict schema & JSON validation
-router.post('/backup/restore', requireAdmin, (req, res) => {
+router.post('/backup/restore', requireAdmin, async (req, res) => {
   const validation = validateAndNormalizeBackupPayload(req.body);
   if ('error' in validation) {
     res.status(400).json({ error: validation.error });
@@ -325,10 +346,102 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
   const { servers, groups, users, plans, announcements, settings } = validation.data;
 
   const db = getDb();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Compute the difference between the live panel state and the restored snapshot
+  // using real account/node identities, before touching any database row.
+  const currentServers = db.prepare('SELECT * FROM servers').all() as unknown as ServerRecord[];
+  const currentGroups = db.prepare('SELECT id, server_ids FROM groups').all() as any[];
+  const currentUsers = db.prepare('SELECT * FROM users').all() as any[];
+  const currentQueue = db.prepare('SELECT * FROM node_sync_queue ORDER BY id ASC').all() as any[];
+
+  const plan = buildRestoreReconcilePlan({
+    nowMs,
+    currentServers,
+    currentGroups,
+    currentUsers,
+    currentQueue,
+    restoredServers: servers,
+    restoredGroups: groups,
+    restoredUsers: users,
+  });
+
+  if (plan.blockers.length > 0) {
+    addSystemLog(
+      'warn',
+      'backup',
+      `Backup restore stopped before replacing data: ${plan.blockers.length} unresolved node/account reconciliation issue(s).`
+    );
+    res.status(409).json({
+      error: plan.blockers[0],
+      blockers: plan.blockers,
+      warnings: plan.warnings,
+    });
+    return;
+  }
+
+  const warnings = [...plan.warnings];
+  const restoredUsersByName = new Map(users.map(u => [String(u.username), u]));
+  for (const decision of plan.decisions) {
+    if (decision.action === 'sync_user') {
+      const restoredUser = restoredUsersByName.get(decision.username);
+      const decrypted = restoredUser
+        ? tryDecryptSecret(restoredUser.encrypted_tunnel_password)
+        : { ok: false as const, value: '' };
+      if (!restoredUser || !decrypted.ok || !decrypted.value) {
+        warnings.push(
+          `Queued pending sync for '${decision.username}' on node '${decision.restoredServerName}': restored tunnel password is missing or cannot be decrypted.`
+        );
+        continue;
+      }
+    }
+  }
+
+  // Every sync restriction/update decision is persisted in the same transaction as
+  // the restore itself; network execution only starts after that transaction commits.
+  const finalJobs = new Map<
+    string,
+    {
+      restoredServerId: number;
+      action: string;
+      username: string;
+      userId: number | null;
+      attempts: number;
+      lastError: string;
+      nextRetryAt: string;
+      createdAt: string;
+    }
+  >();
+  for (const job of plan.preservedJobs) {
+    finalJobs.set(`${job.restoredServerId}|${job.username}`, {
+      restoredServerId: job.restoredServerId,
+      action: job.action,
+      username: job.username,
+      userId: restoredUsersByName.get(job.username)?.id ?? null,
+      attempts: job.attempts,
+      lastError: String(job.last_error || '').slice(0, 240),
+      nextRetryAt: job.next_retry_at,
+      createdAt: job.created_at,
+    });
+  }
+  for (const decision of plan.decisions) {
+    finalJobs.set(`${decision.restoredServerId}|${decision.username}`, {
+      restoredServerId: decision.restoredServerId,
+      action: decision.action,
+      username: decision.username,
+      userId: restoredUsersByName.get(decision.username)?.id ?? null,
+      attempts: 0,
+      lastError: '',
+      nextRetryAt: nowIso,
+      createdAt: nowIso,
+    });
+  }
+
   try {
     runInTransaction(() => {
       db.exec(
-        'DELETE FROM node_enrollments; DELETE FROM node_sync_queue; DELETE FROM banned_ips; DELETE FROM sessions; DELETE FROM plans; DELETE FROM users; DELETE FROM groups; DELETE FROM servers; DELETE FROM announcements;'
+        'DELETE FROM node_enrollments; DELETE FROM node_sync_queue; DELETE FROM usage_checkpoints; DELETE FROM banned_ips; DELETE FROM sessions; DELETE FROM plans; DELETE FROM users; DELETE FROM groups; DELETE FROM servers; DELETE FROM announcements;'
       );
       if (req.auth?.tokenHash) {
         db.prepare('DELETE FROM auth_sessions WHERE token != ?').run(req.auth.tokenHash);
@@ -451,6 +564,23 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
         CROSS JOIN (SELECT 'rx' AS source UNION ALL SELECT 'tx4' UNION ALL SELECT 'tx6') sources
       `);
 
+      const insQueue = db.prepare(`
+        INSERT INTO node_sync_queue (server_id, action, user_id, username, attempts, last_error, next_retry_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const job of finalJobs.values()) {
+        insQueue.run(
+          job.restoredServerId,
+          job.action,
+          job.userId,
+          job.username,
+          job.attempts,
+          job.lastError,
+          job.nextRetryAt,
+          job.createdAt
+        );
+      }
+
       const upsertSet = db.prepare(
         'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
       );
@@ -460,11 +590,71 @@ router.post('/backup/restore', requireAdmin, (req, res) => {
     });
 
     nodeExecutor.disposeAll();
+    invalidateTrafficSampleState();
     addSystemLog('warn', 'backup', `Restored backup (${servers.length} nodes, ${users.length} users).`);
-    res.json({ success: true, restored: { servers: servers.length, users: users.length, groups: groups.length } });
+
+    // Network reconciliation runs strictly after the restore transaction has committed.
+    let syncReport: Record<string, unknown>;
+    try {
+      if (finalJobs.size > 0) {
+        const syncResult = await processPendingSyncQueue(false);
+        const remaining = syncResult.remaining;
+        syncReport = {
+          status: remaining === 0 ? 'complete' : 'pending',
+          complete: remaining === 0,
+          plannedJobs: plan.decisions.length,
+          preservedJobs: plan.preservedJobs.length,
+          totalJobs: finalJobs.size,
+          processed: syncResult.processed,
+          succeeded: syncResult.succeeded,
+          remaining,
+          warnings,
+        };
+      } else {
+        syncReport = {
+          status: 'complete',
+          complete: true,
+          plannedJobs: 0,
+          preservedJobs: 0,
+          totalJobs: 0,
+          processed: 0,
+          succeeded: 0,
+          remaining: (db.prepare('SELECT COUNT(*) AS cnt FROM node_sync_queue').get() as { cnt: number }).cnt,
+          warnings,
+        };
+      }
+    } catch (syncErr: any) {
+      console.error('[Backup Restore Sync]', syncErr);
+      const remaining = (db.prepare('SELECT COUNT(*) AS cnt FROM node_sync_queue').get() as { cnt: number }).cnt;
+      syncReport = {
+        status: 'pending',
+        complete: false,
+        plannedJobs: plan.decisions.length,
+        preservedJobs: plan.preservedJobs.length,
+        totalJobs: finalJobs.size,
+        processed: 0,
+        succeeded: 0,
+        remaining,
+        warnings,
+        error: 'Sync execution failed after restore; pending jobs remain queued for automatic retry.',
+      };
+    }
+
+    addSystemLog(
+      'info',
+      'backup',
+      `Post-restore sync status: ${String(syncReport.status)} (${String(syncReport.succeeded)} succeeded, ${String(syncReport.remaining)} remaining).`
+    );
+
+    res.json({
+      success: true,
+      restored: { servers: servers.length, users: users.length, groups: groups.length },
+      sync: syncReport,
+      warnings,
+    });
   } catch (err) {
     console.error('[Backup Restore]', err);
-    res.status(500).json({ error: 'Failed to restore backup.' });
+    res.status(500).json({ error: 'Failed to restore backup. No changes were applied.' });
   }
 });
 

@@ -82,6 +82,15 @@ export interface Server {
   statsHistory: ServerStatsPoint[];
   servicesStatus: ServerServicesStatus;
   lastCheckedAt?: string | null;
+  sessionsCheckedAt?: string | null;
+  sessionsStatus?: string;
+  sessionsReason?: string;
+  trafficCheckedAt?: string | null;
+  trafficStatus?: string;
+  trafficReason?: string;
+  dropbearCompat?: string;
+  dropbearCompatReason?: string;
+  capabilitiesCheckedAt?: string | null;
   createdAt?: string;
 }
 
@@ -187,6 +196,11 @@ export interface VpnUser extends AccountActivity {
   note: string;
   subToken: string;
   subEnabled?: boolean;
+  enforcementStatus?: string;
+  enforcementReason?: string;
+  enforcementCheckedAt?: string | null;
+  enforcementConfirmedCount?: number;
+  enforcementTotalNodes?: number;
   createdAt?: string;
 }
 
@@ -202,6 +216,9 @@ export interface LiveSession {
   protocol: string;
   startedAt: string;
   bytesUsed: number;
+  stale?: boolean;
+  sessionsStatus?: string;
+  sessionsReason?: string;
 }
 
 export interface AppLog {
@@ -234,6 +251,9 @@ export interface SystemOverview {
   hostExecutionEnabled: boolean;
   vaultSecretConfigured?: boolean;
   pendingSyncCount?: number;
+  unconfirmedRestrictions?: number;
+  nodeCapabilityWarnings?: number;
+  incompleteNodeCounters?: number;
   totalServers: number;
   onlineServers: number;
   totalUsers: number;
@@ -252,7 +272,9 @@ export interface ClientPortalServer {
   ip: string;
   location: string;
   sshPort: number;
-  dropbearPort: number;
+  dropbearPort: number | null;
+  dropbearUnreliable?: boolean;
+  dropbearCompat?: string;
   wsPort: number;
   stunnelPort: number;
   udpgwPort: number;
@@ -288,6 +310,8 @@ export interface PublicSubscriptionNode {
   udpgwPort: number | null;
   customConfig?: string;
   sshUri: string | null;
+  dropbearUnreliable?: boolean;
+  dropbearCompat?: string;
 }
 
 export interface PublicSubscriptionPayload {
@@ -312,6 +336,11 @@ export interface PublicSubscriptionPayload {
   activeSessions: number;
   sessionsIncomplete?: boolean;
   trafficIncomplete?: boolean;
+  enforcementStatus?: string;
+  enforcementReason?: string;
+  enforcementCheckedAt?: string | null;
+  enforcementConfirmedCount?: number;
+  enforcementTotalNodes?: number;
   announcements: Array<{
     id: number;
     title: string;

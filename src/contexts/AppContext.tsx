@@ -38,6 +38,11 @@ interface CreatedAccount {
   queuedCount: number;
 }
 
+interface RestoreResult {
+  sync?: { complete: boolean; remaining: number };
+  warnings?: string[];
+}
+
 interface AppContextType {
   authStatus: AuthStatusResponse | null;
   authLoading: boolean;
@@ -121,7 +126,7 @@ interface AppContextType {
   applySecurityPolicy: (antiBruteforce: boolean, disableRootPassword: boolean) => Promise<void>;
   changeAdminPassword: (currentPassword: string, newPassword: string) => Promise<void>;
   exportBackup: () => Promise<any>;
-  restoreBackup: (backupJson: unknown) => Promise<void>;
+  restoreBackup: (backupJson: unknown) => Promise<RestoreResult>;
 }
 
 const AppContext = createContext<AppContextType | undefined>(undefined);
@@ -656,8 +661,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const restoreBackup = useCallback(async (backupJson: unknown) => {
-    await apiRequest('/api/system/backup/restore', { method: 'POST', body: backupJson });
+    const result = await apiRequest<RestoreResult>('/api/system/backup/restore', { method: 'POST', body: backupJson });
     await refreshAllAdminData();
+    return result;
   }, [refreshAllAdminData]);
 
   const value = useMemo<AppContextType>(

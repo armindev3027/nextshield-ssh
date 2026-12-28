@@ -4,6 +4,7 @@ import { useLanguage } from '../../contexts/LanguageContext';
 import { useApp } from '../../contexts/AppContext';
 import { useToast } from '../../contexts/ToastContext';
 import { Select } from '../../components/ui/Select';
+import { dropbearAdminWarning, normalizeDropbearCompatStatus } from '../../lib/dropbear';
 import {
   LineChart,
   Line,
@@ -230,6 +231,30 @@ export function AdminMonitoring() {
 
                 <div className="p-4 sm:p-6 space-y-6">
                   {!isOnline && <p className="text-sm text-amber-800 dark:text-amber-300">{isFa ? 'سرور آفلاین است. آمار زیر مربوط به آخرین نمونهٔ ثبت‌شده است.' : 'Offline server. These are previously recorded values.'}</p>}
+                  {(srv.dropbearCompat === 'unreliable' ||
+                    srv.dropbearCompat === 'incomplete' ||
+                    (srv.enableDropbear && normalizeDropbearCompatStatus(srv.dropbearCompat) === 'unknown')) &&
+                    (() => {
+                      const warning = dropbearAdminWarning(srv.dropbearCompat, srv.dropbearCompatReason, isFa ? 'fa' : 'en');
+                      return warning ? (
+                        <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+                          {warning}
+                        </p>
+                      ) : null;
+                    })()}
+                  {(srv.sessionsStatus === 'incomplete' || srv.trafficStatus === 'incomplete') && (
+                    <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+                      {isFa
+                        ? `داده‌های ${[
+                            srv.sessionsStatus === 'incomplete' ? `نشست (${srv.sessionsReason || 'نامشخص'})` : '',
+                            srv.trafficStatus === 'incomplete' ? `مصرف (${srv.trafficReason || 'نامشخص'})` : '',
+                          ].filter(Boolean).join('، ')} ناقص است؛ آخرین مقدار حفظ شده و صفر قطعی نیست.`
+                        : `${[
+                            srv.sessionsStatus === 'incomplete' ? `Session data (${srv.sessionsReason || 'unknown'})` : '',
+                            srv.trafficStatus === 'incomplete' ? `usage data (${srv.trafficReason || 'unknown'})` : '',
+                          ].filter(Boolean).join(' and ')} are incomplete; last known values were preserved and are not definite zero.`}
+                    </p>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <Meter label="CPU" value={srv.cpuUsage} icon={Cpu} />
                     <Meter label="RAM" value={srv.ramUsage} icon={MemoryStick} />

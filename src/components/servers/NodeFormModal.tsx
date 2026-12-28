@@ -69,7 +69,7 @@ const EMPTY_FORM: ManualNodeFormPayload = {
   wsPort: 80,
   stunnelPort: 444,
   udpgwPort: 7300,
-  enableDropbear: true,
+  enableDropbear: false,
   enableWs: true,
   enableStunnel: true,
   enableUdpGw: true,

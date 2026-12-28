@@ -716,6 +716,31 @@ export function AdminClients() {
     }
   };
 
+  const restrictionLabel = (user: VpnUser) => {
+    if (!user.enforcementStatus || user.enforcementStatus === 'confirmed') return null;
+    const statusText: Record<string, string> = {
+      command_succeeded_stop_unconfirmed:
+        lang === 'fa' ? 'قفل اعمال شد؛ توقف انتقال تأیید نشد' : 'Lock applied; transfer stop unconfirmed',
+      partial: lang === 'fa' ? 'قفل فقط روی بخشی از نودها اعمال شد' : 'Lock applied on only some nodes',
+      queued: lang === 'fa' ? 'قفل در صف / وضعیت نود نامشخص' : 'Lock queued / node status unknown',
+      failed: lang === 'fa' ? 'فرمان قفل ناموفق' : 'Lock command failed',
+      unknown: lang === 'fa' ? 'وضعیت اعمال قفل نامشخص' : 'Restriction status unknown',
+      not_assigned: lang === 'fa' ? 'گروه/نودی اختصاص داده نشده' : 'No nodes assigned',
+    };
+    const label = statusText[user.enforcementStatus] || statusText.unknown;
+    const total = user.enforcementTotalNodes ?? 0;
+    const count = user.enforcementConfirmedCount ?? 0;
+    if (total > 0 && user.enforcementStatus === 'command_succeeded_stop_unconfirmed') {
+      return lang === 'fa'
+        ? 'حساب قفل شد. قطع اتصال روی ' + count + ' از ' + total + ' سرور تأیید شد.'
+        : 'Account locked. Stop confirmed on ' + count + ' of ' + total + ' servers.';
+    }
+    const progress = total > 0
+      ? (lang === 'fa' ? 'توقف تأییدشده روی ' + count + ' از ' + total + ' سرور' : 'Stop confirmed on ' + count + ' of ' + total)
+      : '';
+    return [label, progress].filter(Boolean).join(' · ');
+  };
+
   const assigned = qrUser ? getAssignedServers(qrUser) : [];
   const hasServers = groups.some(g => g.id === Number(formData.groupId) && g.serverIds.some(id => servers.some(s => s.id === id)));
   const shareButton = (user: VpnUser) => (
@@ -978,9 +1003,16 @@ export function AdminClients() {
                         </div>
                       </div>
                     </div>
-                    <span className={`text-xs font-medium whitespace-nowrap shrink-0 ${meta.cls}`}>
-                      {meta.label}
-                    </span>
+                    <div className="text-end shrink-0">
+                      <span className={`text-xs font-medium whitespace-nowrap ${meta.cls}`}>
+                        {meta.label}
+                      </span>
+                      {restrictionLabel(user) && (
+                        <div className="mt-0.5 max-w-[150px] text-xs leading-5 text-amber-800 dark:text-amber-300 whitespace-normal [overflow-wrap:anywhere]">
+                          {restrictionLabel(user)}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-400">
@@ -1176,6 +1208,11 @@ export function AdminClients() {
 
                       <td className="px-4 py-3.5">
                         <span className={`text-xs font-medium whitespace-nowrap ${meta.cls}`}>{meta.label}</span>
+                        {restrictionLabel(user) && (
+                          <div className="mt-1 max-w-[190px] text-xs leading-5 text-amber-800 dark:text-amber-300 whitespace-normal [overflow-wrap:anywhere]">
+                            {restrictionLabel(user)}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-2.5 py-3">

@@ -21,8 +21,14 @@ import {
   BatchSyncUserSpec,
   buildBatchUserSyncScript,
   computeNetworkMbps,
+  DROPBEAR_PRIMARY_FALLBACK_MARKER,
+  DROPBEAR_ROOT_WORKER_MARKER,
+  evaluateDropbearCompatibility,
+  formatLinuxAccountExpiry,
   NetByteSample,
-  parseDropbearSessions,
+  parseDropbearFallback,
+  parsePrimarySessionProbe,
+  type DropbearCompatibilityDecision,
 } from '../domain/rules';
 
 const execAsync = promisify(exec);
@@ -71,6 +77,7 @@ export interface ServerRecord {
   auth_type: 'local' | 'managed_key' | 'key' | 'password';
   encrypted_secret: string;
   host_fingerprint?: string;
+  status?: string;
   consecutive_failures?: number;
   cooldown_until?: string | null;
 }
@@ -113,6 +120,17 @@ export interface ParsedSession {
   clientIp: string;
   protocol: string;
   startedAt: string;
+}
+
+export interface LiveSessionsResult {
+  sessions: ParsedSession[];
+  sandbox: boolean;
+  ok: boolean;
+  error?: string;
+  incomplete: boolean;
+  reliable: boolean;
+  warnings: string[];
+  dropbearCompatibility: DropbearCompatibilityDecision | null;
 }
 
 class NodeExecutor {
@@ -704,13 +722,7 @@ class NodeExecutor {
       : 2;
     const quotaBytes = Math.max(0, Math.floor(params.quotaBytes || 0));
 
-    let expireFlag = '-1';
-    if (params.expiresAt) {
-      const d = new Date(params.expiresAt);
-      if (!Number.isNaN(d.getTime())) {
-        expireFlag = d.toISOString().slice(0, 10);
-      }
-    }
+    const expireFlag = formatLinuxAccountExpiry(params.expiresAt);
 
     const limitMetadataB64 = Buffer.from(
       JSON.stringify({
@@ -732,7 +744,7 @@ class NodeExecutor {
       `mkdir -p /etc/nexus-panel/limits`,
       `if ! id -u ${user} >/dev/null 2>&1; then useradd -M -s /usr/sbin/nologin -g nexus-vpn ${user}; else usermod -s /usr/sbin/nologin -g nexus-vpn ${user}; fi`,
       `printf '%s' '${chpasswdPayloadB64}' | base64 -d | chpasswd`,
-      `chage -E ${expireFlag} ${user}`,
+      `TZ=UTC chage -E ${expireFlag} ${user}`,
       lockCmd,
       `printf '%s' '${limitMetadataB64}' | base64 -d > /etc/nexus-panel/limits/${user}.json`,
       `USER_UID=$(id -u ${user})`,
@@ -1012,12 +1024,13 @@ class NodeExecutor {
     };
   }
 
-  public async readLiveSessions(
-    server: ServerRecord
-  ): Promise<{ sessions: ParsedSession[]; sandbox: boolean; ok?: boolean; error?: string }> {
+  public async readLiveSessions(server: ServerRecord): Promise<LiveSessionsResult> {
     // Parse active OpenSSH (sshd: / OpenSSH 9.8+ & 10.x sshd-session:) user sessions using UID->pwd lookup
     // so usernames longer than 8 chars are never truncated by `ps -eo user=`.
-    // Dropbear sessions are correlated accurately via comm === 'dropbear' && ppid > 1 + auth logs below.
+    // Process + socket data is sufficient in the common case; Dropbear auth logs are
+    // only requested as a fallback when a live worker has no peer address/info OR
+    // when a Dropbear worker is still root-owned (which may be a pre-auth worker or
+    // an authenticated forwarding worker that never dropped privileges).
     const pyScript = [
       'import pwd, re, shutil, subprocess',
       'ps = subprocess.check_output(["ps", "-eo", "pid=,ppid=,uid=,args="], text=True, stderr=subprocess.DEVNULL)',
@@ -1034,94 +1047,199 @@ class NodeExecutor {
       '    for pid_hit in re.findall(r"pid=(\\d+)", line):',
       '        ip_by_pid[pid_hit] = peer_ip',
       'seen = set()',
+      'fallback = False',
       'for line in ps.splitlines():',
       '    parts = line.strip().split(None, 3)',
       '    if len(parts) < 4:',
       '        continue',
       '    pid, ppid, uid_s, args = parts',
       '    try:',
-      '        uid = int(uid_s)',
-      '        if uid == 0:',
-      '            continue',
-      '        usr = pwd.getpwuid(uid).pw_name',
+      '        ppid_i = int(ppid)',
+      '        pid_i = int(pid)',
       '    except Exception:',
       '        continue',
-      '    if usr == "root":',
+      '    is_dropbear = args.split(None, 1)[0].rsplit("/", 1)[-1] == "dropbear" and ppid_i > 1',
+      '    is_openssh = args.startswith(("sshd:", "sshd-session:"))',
+      '    if not is_dropbear and not is_openssh:',
       '        continue',
-      '    if args.split(None, 1)[0].rsplit("/", 1)[-1] == "dropbear" and int(ppid) > 1:',
-      '        peer = ip_by_pid.get(pid) or "Connected"',
+      '    try:',
+      '        uid = int(uid_s)',
+      '    except Exception:',
+      '        if is_dropbear:',
+      '            fallback = True',
+      '        continue',
+      '    if is_dropbear:',
+      '        if uid == 0:',
+      '            # NEVER attribute a root-owned Dropbear worker to a VPN user.',
+      '            print(' + JSON.stringify(DROPBEAR_ROOT_WORKER_MARKER) + ')',
+      '            fallback = True',
+      '            continue',
+      '        try:',
+      '            usr = pwd.getpwuid(uid).pw_name',
+      '        except Exception:',
+      '            fallback = True',
+      '            continue',
+      '        if usr == "root":',
+      '            fallback = True',
+      '            continue',
+      '        peer = ip_by_pid.get(pid) or ""',
+      '        if not peer:',
+      '            fallback = True',
       '        print(f"{pid}|{usr}|{peer}|dropbear")',
-      '    elif args.startswith(("sshd:", "sshd-session:")):',
+      '    elif is_openssh:',
+      '        if uid == 0:',
+      '            continue',
+      '        try:',
+      '            usr = pwd.getpwuid(uid).pw_name',
+      '        except Exception:',
+      '            continue',
+      '        if usr == "root":',
+      '            continue',
       '        if "[priv]" in args or "[net]" in args:',
       '            continue',
-      '        peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or "Connected"',
+      '        peer = ip_by_pid.get(pid) or ip_by_pid.get(ppid) or ""',
       '        key = (usr, ppid, "openssh")',
       '        if key in seen:',
       '            continue',
       '        seen.add(key)',
       '        print(f"{pid}|{usr}|{peer}|openssh")',
+      `if fallback: print(${JSON.stringify(DROPBEAR_PRIMARY_FALLBACK_MARKER)})`,
     ].join('\n');
     const pyB64 = Buffer.from(pyScript, 'utf8').toString('base64');
     const cmd = `printf '%s' '${pyB64}' | base64 -d | python3 -`;
-    const SEP_PS = '===NEXUS_DROPBEAR_PS===';
-    const SEP_LOG = '===NEXUS_DROPBEAR_LOG===';
-    const combinedCmd = [
-      cmd + ' || exit 1',
-      `printf '\\n${SEP_PS}\\n'`,
-      `ps -eo pid=,ppid=,comm= 2>/dev/null || true`,
-      `printf '\\n${SEP_LOG}\\n'`,
-      `DB_LOG=$(journalctl -u dropbear -n 2000 --no-pager 2>/dev/null | grep -i "auth succeeded" | tail -n 400 || true); if [ -z "$DB_LOG" ]; then tail -n 2000 /var/log/auth.log 2>/dev/null | grep -i "dropbear.*auth succeeded" | tail -n 400 || true; else printf '%s\\n' "$DB_LOG"; fi`,
-    ].join('; ');
 
-    const res = await this.run(server, combinedCmd);
+    const res = await this.run(server, cmd);
     if (res.sandbox) {
-      return { sessions: [], sandbox: true, ok: true };
+      return {
+        sessions: [],
+        sandbox: true,
+        ok: true,
+        incomplete: false,
+        reliable: false,
+        warnings: [],
+        dropbearCompatibility: null,
+      };
     }
     if (!res.ok) {
-      return { sessions: [], sandbox: false, ok: false, error: res.stderr || 'Failed to read live sessions' };
+      return {
+        sessions: [],
+        sandbox: false,
+        ok: false,
+        error: res.stderr || 'Failed to read live sessions',
+        incomplete: true,
+        reliable: false,
+        warnings: ['session_probe_failed'],
+        dropbearCompatibility: null,
+      };
     }
 
-    const [sessionPart = '', restAfterPs = ''] = res.stdout.split(SEP_PS);
-    const [psOutput = '', authLogOutput = ''] = restAfterPs.split(SEP_LOG);
-
-    const sessions: ParsedSession[] = [];
-    const seenPids = new Set<number>();
     const nowIso = new Date().toISOString();
+    const probe = parsePrimarySessionProbe(res.stdout);
+    const warnings = [...probe.warnings];
+    let incomplete = probe.invalidLines > 0;
+    let reliable = probe.invalidLines === 0;
+    let dropbearCompatibility: DropbearCompatibilityDecision | null = null;
+    const sessions: ParsedSession[] = probe.sessions.map(s => ({
+      username: s.username,
+      pid: s.pid,
+      clientIp: s.clientIp,
+      protocol: s.protocol,
+      startedAt: nowIso,
+    }));
 
-    for (const line of sessionPart.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const [pidStr, user, clientIp, protocol] = trimmed.split('|');
-      const pid = Number(pidStr);
-      if (!Number.isInteger(pid) || !user) continue;
-      if (seenPids.has(pid)) continue;
-      seenPids.add(pid);
-      sessions.push({
-        username: user,
-        pid,
-        clientIp: clientIp || 'Connected',
-        protocol: protocol === 'dropbear' ? 'dropbear' : 'openssh',
-        startedAt: nowIso,
-      });
+    if (!probe.needsDropbearFallback && probe.sessions.some(s => s.protocol === 'dropbear')) {
+      // UID-based Dropbear sessions with complete socket data are positive evidence
+      // that account-level attribution is working on this node.
+      dropbearCompatibility = evaluateDropbearCompatibility({});
     }
 
-    for (const dbSess of parseDropbearSessions(psOutput, authLogOutput)) {
-      if (seenPids.has(dbSess.pid)) {
-        const worker = sessions.find(s => s.pid === dbSess.pid && s.protocol === 'dropbear' && s.username === dbSess.username);
-        if (worker && worker.clientIp === 'Connected') worker.clientIp = dbSess.clientIp;
-        continue;
+    if (probe.needsDropbearFallback) {
+      const SEP_PS = '===NEXUS_DROPBEAR_PS===';
+      const SEP_LOG = '===NEXUS_DROPBEAR_LOG===';
+      const SEP_PASSWD = '===NEXUS_DROPBEAR_PASSWD===';
+      const fallbackCmd = [
+        `printf '\\n${SEP_PS}\\n'`,
+        `ps -eo pid=,ppid=,uid=,comm= 2>/dev/null || true`,
+        `printf '\\n${SEP_LOG}\\n'`,
+        `DB_LOG=$(journalctl -u dropbear -n 2000 --no-pager 2>/dev/null | grep -i "auth succeeded" | tail -n 400 || true); if [ -z "$DB_LOG" ]; then tail -n 2000 /var/log/auth.log 2>/dev/null | grep -i "dropbear.*auth succeeded" | tail -n 400 || true; else printf '%s\\n' "$DB_LOG"; fi`,
+        `printf '\\n${SEP_PASSWD}\\n'`,
+        `getent passwd 2>/dev/null | cut -d: -f1,3 || true`,
+      ].join('; ');
+      const fbRes = await this.run(server, fallbackCmd);
+      if (fbRes.sandbox === false && fbRes.ok) {
+        const out = fbRes.stdout || '';
+        const section = (startMarker: string, endMarker?: string) => {
+          const start = out.indexOf(startMarker);
+          if (start < 0) return '';
+          const afterStart = out.slice(start + startMarker.length);
+          if (!endMarker) return afterStart;
+          const end = afterStart.indexOf(endMarker);
+          return end < 0 ? afterStart : afterStart.slice(0, end);
+        };
+        const psOutput = section(SEP_PS, SEP_LOG);
+        const authLogOutput = section(SEP_LOG, SEP_PASSWD);
+        const passwdOutput = section(SEP_PASSWD);
+        const fallback = parseDropbearFallback(psOutput, authLogOutput, passwdOutput);
+        const byPid = new Map(sessions.map(s => [s.pid, s]));
+        for (const dbSess of fallback.sessions) {
+          const existing = byPid.get(dbSess.pid);
+          if (existing) {
+            // Keep the live process UID username; only fill a missing address when
+            // the PID still belongs to the same user (guards against PID reuse).
+            if (existing.protocol === 'dropbear' && existing.username === dbSess.username && !existing.clientIp) {
+              existing.clientIp = dbSess.clientIp;
+            }
+            continue;
+          }
+          const added: ParsedSession = {
+            username: dbSess.username,
+            pid: dbSess.pid,
+            clientIp: dbSess.clientIp || '',
+            protocol: 'dropbear',
+            startedAt: nowIso,
+          };
+          sessions.push(added);
+          byPid.set(added.pid, added);
+        }
+        const hadDropbearEvidence =
+          fallback.authenticatedWorkers > 0 ||
+          fallback.sessions.length > 0 ||
+          fallback.rootWorkers > 0 ||
+          fallback.uidMismatchWorkers > 0 ||
+          fallback.unmappedWorkers > 0 ||
+          probe.sessions.some(s => s.protocol === 'dropbear');
+        if (hadDropbearEvidence) {
+          dropbearCompatibility = evaluateDropbearCompatibility({
+            rootWorkers: fallback.rootWorkers,
+            uidMismatchWorkers: fallback.uidMismatchWorkers,
+            unmappedWorkers: fallback.unmappedWorkers,
+          });
+          if (fallback.rootWorkers > 0) warnings.push('dropbear_worker_runs_as_root');
+          if (fallback.uidMismatchWorkers > 0) warnings.push('dropbear_uid_mismatch');
+          if (fallback.unmappedWorkers > 0) warnings.push('dropbear_session_mapping_unmapped');
+          if (dropbearCompatibility.status !== 'reliable') {
+            incomplete = true;
+            reliable = false;
+          }
+        }
+      } else {
+        warnings.push('dropbear_fallback_failed');
+        incomplete = true;
+        reliable = false;
+        if (probe.rootDropbearWorkers > 0) warnings.push('dropbear_worker_runs_as_root');
       }
-      seenPids.add(dbSess.pid);
-      sessions.push({
-        username: dbSess.username,
-        pid: dbSess.pid,
-        clientIp: dbSess.clientIp || 'Connected',
-        protocol: 'dropbear',
-        startedAt: nowIso,
-      });
     }
 
-    return { sessions, sandbox: false, ok: true };
+    const uniqueWarnings = Array.from(new Set(warnings));
+    return {
+      sessions,
+      sandbox: false,
+      ok: true,
+      incomplete,
+      reliable: reliable && !incomplete,
+      warnings: uniqueWarnings,
+      dropbearCompatibility,
+    };
   }
 
   public async collectUserTraffic(server: ServerRecord): Promise<TrafficSample | null> {

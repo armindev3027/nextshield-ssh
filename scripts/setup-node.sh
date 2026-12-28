@@ -24,7 +24,8 @@ DROPBEAR_PORT=443
 WS_PORT=80
 STUNNEL_PORT=444
 UDPGW_PORT=7300
-ENABLE_DROPBEAR=1
+ENABLE_DROPBEAR=0
+DROPBEAR_EXPLICIT=0
 ENABLE_WS=1
 ENABLE_STUNNEL=1
 ENABLE_UDPGW=1
@@ -115,6 +116,31 @@ resolve_service_port() {
   echo "${preferred}"
 }
 
+# Resolve the setting before package installation touches /etc/default/dropbear.
+# Enrollment passes an explicit preference. Plain re-runs and CLI updates share
+# this path, including older nodes whose ports file lacks an enable flag.
+resolve_dropbear_setting() {
+  local ports_file="$1" defaults_file="$2" state
+  if [ "$DROPBEAR_EXPLICIT" = 1 ] || [ ! -f "$ports_file" ]; then
+    return 0
+  fi
+  state="$(systemctl is-enabled dropbear.service 2>/dev/null || true)"
+  case "$state" in
+    enabled|enabled-runtime) ENABLE_DROPBEAR=1 ;;
+    disabled|masked|masked-runtime) ENABLE_DROPBEAR=0 ;;
+    *)
+      if grep -Eq '^NO_START=0[[:space:]]*$' "$defaults_file" 2>/dev/null; then
+        ENABLE_DROPBEAR=1
+      elif grep -Eq '^NO_START=1[[:space:]]*$' "$defaults_file" 2>/dev/null; then
+        ENABLE_DROPBEAR=0
+      else
+        echo "Cannot determine existing Dropbear setting. Specify --enable-dropbear 0 or 1." >&2
+        return 1
+      fi
+      ;;
+  esac
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ssh-port) SSH_PORT="${2:?Missing value for $1}"; shift 2 ;;
@@ -122,7 +148,7 @@ while [[ $# -gt 0 ]]; do
     --ws-port) WS_PORT="${2:?Missing value for $1}"; shift 2 ;;
     --stunnel-port) STUNNEL_PORT="${2:?Missing value for $1}"; shift 2 ;;
     --udpgw-port) UDPGW_PORT="${2:?Missing value for $1}"; shift 2 ;;
-    --enable-dropbear) ENABLE_DROPBEAR="$(parse_bool_flag "${2:?Missing value for $1}")"; shift 2 ;;
+    --enable-dropbear) DROPBEAR_EXPLICIT=1; ENABLE_DROPBEAR="$(parse_bool_flag "${2:?Missing value for $1}")"; shift 2 ;;
     --enable-ws) ENABLE_WS="$(parse_bool_flag "${2:?Missing value for $1}")"; shift 2 ;;
     --enable-stunnel) ENABLE_STUNNEL="$(parse_bool_flag "${2:?Missing value for $1}")"; shift 2 ;;
     --enable-udpgw) ENABLE_UDPGW="$(parse_bool_flag "${2:?Missing value for $1}")"; shift 2 ;;
@@ -132,6 +158,8 @@ while [[ $# -gt 0 ]]; do
     *) shift ;;
   esac
 done
+
+resolve_dropbear_setting /etc/nexus-panel/node-ports.env /etc/default/dropbear
 
 if [ "${SSH_PORT}" = "auto" ] || [ "${SSH_PORT}" = "0" ]; then
   SSH_PORT="$(detect_current_ssh_port)"
@@ -1080,7 +1108,9 @@ def collect_active_sessions():
             continue
 
         if comm == "dropbear" and ppid != 1:
-            dropbear_workers.append(pid)
+            # Keep the real process UID. A root-owned Dropbear worker must never
+            # be attributed to a VPN account or killed as if it belonged to one.
+            dropbear_workers.append((pid, uid))
             continue
 
         if uid == 0:
@@ -1108,15 +1138,27 @@ def collect_active_sessions():
     if dropbear_workers:
         auth_by_pid = read_dropbear_auth_map()
         seen_dropbear_pids = set()
-        for pid in dropbear_workers:
+        for pid, uid in dropbear_workers:
             if pid in seen_dropbear_pids:
                 continue
-            auth = auth_by_pid.get(pid)
-            if not auth:
+            if uid == 0:
+                # Pre-auth workers and authenticated forwarding workers that did
+                # not drop privileges are excluded (FAIL-open visibility, never
+                # misattributed to a user or root).
                 continue
-            username, client_ip = auth
+            try:
+                username = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                continue
             if not username or username == "root":
                 continue
+            auth = auth_by_pid.get(pid)
+            client_ip = ""
+            if auth:
+                auth_user, client_ip = auth
+                if auth_user != username:
+                    # PID/username mismatch: do not attribute this process.
+                    continue
             seen_dropbear_pids.add(pid)
             sessions.append({
                 "pid": pid,
@@ -1128,9 +1170,18 @@ def collect_active_sessions():
     return sessions
 
 
+def parse_expiry(value):
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
 def enforce_once():
     if not os.path.isdir(LIMITS_DIR):
-        return
+        return 15.0
     active_sessions = collect_active_sessions()
 
     user_sessions = {}
@@ -1138,6 +1189,7 @@ def enforce_once():
         user_sessions.setdefault(sess["username"], []).append(sess["pid"])
 
     now = datetime.now(timezone.utc)
+    sleep_seconds = 15.0
     for path in glob.glob(os.path.join(LIMITS_DIR, "*.json")):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -1152,15 +1204,22 @@ def enforce_once():
         locked = bool(cfg.get("locked", False))
         expires_at = cfg.get("expiresAt")
         if expires_at:
-            try:
-                exp = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            exp = parse_expiry(expires_at)
+            if exp is not None:
+                if exp.tzinfo is None:
+                    exp = exp.replace(tzinfo=timezone.utc)
                 if exp <= now:
                     locked = True
-            except Exception:
-                pass
+                else:
+                    delta = (exp - now).total_seconds()
+                    if delta > 0:
+                        sleep_seconds = min(sleep_seconds, max(0.05, delta))
 
         pids = sorted(user_sessions.get(user, []))
-        if locked and pids:
+        if locked:
+            # Always lock the OS account at exact UTC expiry, even when there is
+            # no active session right now, so a new login cannot slip in during
+            # the chage daily-date grace window.
             subprocess.run(["usermod", "-L", user], stderr=subprocess.DEVNULL)
             for pid in pids:
                 subprocess.run(["kill", "-9", str(pid)], stderr=subprocess.DEVNULL)
@@ -1171,6 +1230,7 @@ def enforce_once():
         if max_conn > 0 and len(pids) > max_conn:
             for extra_pid in pids[max_conn:]:
                 subprocess.run(["kill", "-9", str(extra_pid)], stderr=subprocess.DEVNULL)
+    return sleep_seconds
 
 
 if __name__ == "__main__":
@@ -1178,8 +1238,8 @@ if __name__ == "__main__":
         print(json.dumps(collect_active_sessions()))
         sys.exit(0)
     while True:
-        enforce_once()
-        time.sleep(15)
+        delay = enforce_once()
+        time.sleep(delay)
 AGENTEOF
 chmod +x /usr/local/bin/nexus-agent.py
 
@@ -1226,7 +1286,7 @@ svc_badge() {
 cmd_status() {
   local load_avg mem_info bbr_state user_cnt
   load_avg="$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo 'n/a')"
-  mem_info="$(free -h 2>/dev/null | awk '/Mem:/ {print $3 " / " $2}')"
+  mem_info="$(free -h 2>/dev/null | awk '/Mem:/ {print $3 " / " $2}' || echo 'n/a')"
   bbr_state="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 'unknown')"
   user_cnt="$(find /etc/nexus-panel/limits -maxdepth 1 -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
 
@@ -1354,6 +1414,10 @@ show_help() {
   echo "  sessions         List active VPN user tunnel sessions"
   echo "  firewall         Re-apply IPv4/IPv6 isolation, rate-limit & quota firewall chains"
   echo "  doctor           Self-diagnose and auto-restart failed services"
+  echo ""
+  echo "  Note: after a panel update (e.g. 'nextshield update'), re-run this stack with:"
+  echo "        nextshield update --reapply-node"
+  echo "  Non-interactive 'nextshield update' does NOT re-apply node scripts automatically."
 }
 
 interactive_menu() {

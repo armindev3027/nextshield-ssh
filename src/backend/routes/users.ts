@@ -32,6 +32,8 @@ import {
   buildBase64SubscriptionFeed,
   buildSshUri,
   computeEffectiveUserStatus,
+  isDropbearOfferedForAccount,
+  normalizeDropbearCompatStatus,
   reconcileStoredUserStatus,
   shouldUserBeLocked,
 } from '../domain/rules';
@@ -40,6 +42,7 @@ import {
   executeBatchUserSyncAcrossServers,
   executeUserSyncAcrossServers,
 } from '../services/SyncQueue';
+import { logRestrictionOutcome, recordUserEnforcementState } from '../services/Enforcement';
 
 const router = Router();
 
@@ -106,6 +109,11 @@ function serializeUser(row: any, sessionCounts: Map<number, number>) {
     subToken: row.sub_token,
     subEnabled: row.sub_enabled === undefined ? true : Boolean(row.sub_enabled),
     activeSessions: sessionCounts.get(row.id) || 0,
+    enforcementStatus: row.enforcement_status || '',
+    enforcementReason: row.enforcement_reason || '',
+    enforcementCheckedAt: row.enforcement_checked_at || null,
+    enforcementConfirmedCount: Number(row.enforcement_confirmed_count || 0),
+    enforcementTotalNodes: Number(row.enforcement_total_nodes || 0),
     createdAt: row.created_at,
   };
 }
@@ -180,6 +188,11 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
     firstConnectedAt: user.first_connected_at,
     maxConnections: user.max_connections,
     activeSessions, sessionsIncomplete, trafficIncomplete,
+    enforcementStatus: user.enforcement_status || '',
+    enforcementReason: user.enforcement_reason || '',
+    enforcementCheckedAt: user.enforcement_checked_at || null,
+    enforcementConfirmedCount: Number(user.enforcement_confirmed_count || 0),
+    enforcementTotalNodes: Number(user.enforcement_total_nodes || 0),
     announcements: announcements.map(a => ({
       id: a.id,
       title: a.title,
@@ -188,7 +201,12 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
       createdAt: a.created_at,
     })),
     nodes: isActive
-      ? servers.map(s => ({
+      ? servers.map(s => {
+          const dropbearCompat = normalizeDropbearCompatStatus((s as any).dropbear_compat);
+          const dropbearOffered =
+            Boolean(s.enable_dropbear) && isDropbearOfferedForAccount(user, dropbearCompat);
+          const dropbearUnreliable = Boolean(s.enable_dropbear) && !dropbearOffered;
+          return {
           id: s.id,
           name: s.name,
           location: s.location,
@@ -196,7 +214,9 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
           status: (s as any).status || 'online',
           latencyMs: Number((s as any).latency_ms || 0),
           sshPort: s.ssh_port,
-          dropbearPort: s.enable_dropbear ? s.dropbear_port : null,
+          dropbearPort: dropbearOffered ? s.dropbear_port : null,
+          dropbearUnreliable,
+          dropbearCompat,
           wsPort: s.enable_ws ? s.ws_port : null,
           stunnelPort: s.enable_stunnel ? s.stunnel_port : null,
           udpgwPort: user.enable_udpgw && s.enable_udpgw ? s.udpgw_port : null,
@@ -204,7 +224,8 @@ router.get('/sub/:token', publicSubRateLimit, (req, res) => {
           sshUri: exposedPassword
             ? buildSshUri(user.username, exposedPassword, s.ip, s.ssh_port, s.name)
             : null,
-        }))
+          };
+        })
       : [],
   });
 });
@@ -851,15 +872,28 @@ router.post('/:id/toggle', requireAdmin, async (req, res) => {
 
   const servers = getServersForGroup(user.group_id);
   const shouldLock = nextStatus !== 'active';
-  await executeUserSyncAcrossServers(
+  const syncResult = await executeUserSyncAcrossServers(
     servers,
     shouldLock ? 'lock_user' : 'unlock_user',
     { userId, username: user.username }
   );
+  if (shouldLock && syncResult.enforcement) {
+    syncResult.enforcement = recordUserEnforcementState(user.username, syncResult.enforcement, userId, false, true);
+    logRestrictionOutcome(user.username, 'manual', syncResult.enforcement);
+  }
 
-  addSystemLog('info', 'users', `User '${user.username}' ${shouldLock ? 'locked' : 'unlocked'} (status: ${nextStatus}).`);
+  addSystemLog(
+    syncResult.enforcement && !syncResult.enforcement.confirmed ? 'warn' : 'info',
+    'users',
+    `User '${user.username}' ${shouldLock ? 'locked' : 'unlocked'} (status: ${nextStatus}).`
+  );
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  res.json({ user: serializeUser(updated, new Map()) });
+  res.json({
+    user: serializeUser(updated, new Map()),
+    syncedCount: syncResult.okCount,
+    queuedCount: syncResult.queuedCount,
+    ...(syncResult.enforcement ? { enforcement: syncResult.enforcement } : {}),
+  });
 });
 
 // Reset bandwidth usage (never unlocks disabled or expired users)

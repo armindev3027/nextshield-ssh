@@ -3,8 +3,16 @@ node_modules/
 dist/
 build/
 coverage/
+release-out/
 *.log
 *.map
+release.json
+.nextshield-install.json
+
+# Test / benchmark leftovers (not runtime)
+scripts/tests/
+scripts/*.test.mjs
+scripts/quota-*.ts
 
 # Runtime Data, Databases & Backups
 data/

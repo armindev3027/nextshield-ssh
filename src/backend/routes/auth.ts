@@ -11,7 +11,12 @@ import {
   tryDecryptSecret,
   verifyPasswordAsync,
 } from '../crypto';
-import { computeEffectiveUserStatus, shouldUserBeLocked } from '../domain/rules';
+import {
+  computeEffectiveUserStatus,
+  isDropbearOfferedForAccount,
+  normalizeDropbearCompatStatus,
+  shouldUserBeLocked,
+} from '../domain/rules';
 import {
   isValidAdminUsername,
   isValidPassword,
@@ -261,6 +266,10 @@ router.get('/client/activity', requireAuth, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({ id: client.id, status, usedBytes: client.used_bytes, quotaBytes: client.quota_bytes,
     expiresAt: client.expires_at, firstConnectedAt: client.first_connected_at,
+    enforcementStatus: client.enforcement_status || '',
+    enforcementReason: client.enforcement_reason || '',
+    enforcementConfirmedCount: Number(client.enforcement_confirmed_count || 0),
+    enforcementTotalNodes: Number(client.enforcement_total_nodes || 0),
     ...clientActivity(client.id, status === 'active' ? safeParseNumberArray(client.server_ids) : []) });
 });
 
@@ -303,7 +312,9 @@ router.get('/me', requireAuth, (req, res) => {
 
   const allServers = db.prepare(`
     SELECT id, name, ip, location, mode, ssh_port, dropbear_port, ws_port, stunnel_port, udpgw_port,
-           enable_dropbear, enable_ws, enable_stunnel, enable_udpgw, custom_config, status, latency_ms, services_status
+           enable_dropbear, enable_ws, enable_stunnel, enable_udpgw, custom_config, status, latency_ms,
+           services_status, sessions_checked_at, traffic_checked_at, traffic_status, traffic_reason,
+           sessions_status, sessions_reason, dropbear_compat, dropbear_compat_reason
     FROM servers
   `).all() as any[];
 
@@ -311,24 +322,32 @@ router.get('/me', requireAuth, (req, res) => {
     effectiveStatus === 'active'
       ? allServers
           .filter(s => serverIds.includes(s.id))
-          .map(s => ({
-            id: s.id,
-            name: s.name,
-            ip: s.ip,
-            location: s.location,
-            sshPort: s.ssh_port,
-            dropbearPort: s.dropbear_port,
-            wsPort: s.ws_port,
-            stunnelPort: s.stunnel_port,
-            udpgwPort: s.udpgw_port,
-            enableDropbear: Boolean(s.enable_dropbear),
-            enableWs: Boolean(s.enable_ws),
-            enableStunnel: Boolean(s.enable_stunnel),
-            enableUdpGw: Boolean(s.enable_udpgw),
-            customConfig: s.custom_config || '',
-            status: s.status,
-            latencyMs: Number(s.latency_ms || 0),
-          }))
+          .map(s => {
+            const dropbearCompat = normalizeDropbearCompatStatus(s.dropbear_compat);
+            const dropbearOffered =
+              Boolean(s.enable_dropbear) && isDropbearOfferedForAccount(client, dropbearCompat);
+            const dropbearUnreliable = Boolean(s.enable_dropbear) && !dropbearOffered;
+            return {
+              id: s.id,
+              name: s.name,
+              ip: s.ip,
+              location: s.location,
+              sshPort: s.ssh_port,
+              dropbearPort: dropbearOffered ? s.dropbear_port : null,
+              dropbearUnreliable,
+              dropbearCompat,
+              wsPort: s.ws_port,
+              stunnelPort: s.stunnel_port,
+              udpgwPort: s.udpgw_port,
+              enableDropbear: Boolean(s.enable_dropbear),
+              enableWs: Boolean(s.enable_ws),
+              enableStunnel: Boolean(s.enable_stunnel),
+              enableUdpGw: Boolean(s.enable_udpgw),
+              customConfig: s.custom_config || '',
+              status: s.status,
+              latencyMs: Number(s.latency_ms || 0),
+            };
+          })
       : [];
 
   const announcements = db
@@ -363,6 +382,11 @@ router.get('/me', requireAuth, (req, res) => {
       status: effectiveStatus,
       subToken: client.sub_token,
       subEnabled: client.sub_enabled === undefined ? true : Boolean(client.sub_enabled),
+      enforcementStatus: client.enforcement_status || '',
+      enforcementReason: client.enforcement_reason || '',
+      enforcementCheckedAt: client.enforcement_checked_at || null,
+      enforcementConfirmedCount: Number(client.enforcement_confirmed_count || 0),
+      enforcementTotalNodes: Number(client.enforcement_total_nodes || 0),
     },
     servers: assignedServers,
     announcements: announcements.map(a => ({

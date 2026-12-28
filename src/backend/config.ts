@@ -65,6 +65,8 @@ export interface AppConfig {
   dataDir: string;
   sshCommandTimeoutMs: number;
   cookieSameSite: CookieSameSite;
+  /** Stage 5C experimental flag; default false preserves the 20 s-only sampling behavior. */
+  experimentalQuotaPredictiveSampling: boolean;
 }
 
 let cached: AppConfig | null = null;
@@ -84,6 +86,8 @@ export function getConfig(): AppConfig {
     ),
     sshCommandTimeoutMs: parseSshTimeoutMs(process.env.NEXTSHIELD_SSH_TIMEOUT_MS),
     cookieSameSite: parseCookieSameSite(process.env.COOKIE_SAME_SITE),
+    experimentalQuotaPredictiveSampling:
+      (process.env.NEXTSHIELD_EXPERIMENTAL_QUOTA_PREDICTIVE_SAMPLING || '').trim().toLowerCase() === 'true',
   };
   return cached;
 }

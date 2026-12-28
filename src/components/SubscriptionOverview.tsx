@@ -62,14 +62,26 @@ export function SubscriptionOverview({ account, online, total }: {
         <div className="mt-4 space-y-1.5">
           <div className="flex justify-between text-xs gap-2 flex-wrap">
             <span>{fa ? 'مصرف از کل سهمیه' : 'Data used'}</span>
-            <bdi dir="ltr">{formatBytes(usedBytes)} / {formatBytes(quotaBytes)} · {Math.min(100, 100 * usedBytes / quotaBytes).toFixed(1)}%</bdi>
+            <bdi dir="ltr">{formatBytes(usedBytes)} / {formatBytes(quotaBytes)} · {(100 * usedBytes / quotaBytes).toFixed(1)}%</bdi>
           </div>
+          {usedBytes > quotaBytes && (
+            <p className="text-xs text-amber-200">
+              {fa ? 'مصرف بیشتر از سهمیه' : 'Over quota'} · <bdi dir="ltr">{formatBytes(usedBytes - quotaBytes)}</bdi>
+            </p>
+          )}
           <div dir="ltr" role="meter" aria-label={fa ? 'مصرف حجم' : 'Data usage'} aria-valuenow={Math.min(usedBytes,quotaBytes)}
             aria-valuemin={0} aria-valuemax={quotaBytes} aria-valuetext={formatBytes(usedBytes)} className="h-2 overflow-hidden rounded-full bg-white/15">
             <div className={'h-full rounded-full ' + (usedBytes >= quotaBytes * .9 ? 'bg-amber-300' : 'bg-teal-300')}
               style={{width: Math.min(100, usedBytes / quotaBytes * 100) + '%'}} />
           </div>
         </div>
+      )}
+      {!active && account.enforcementStatus && account.enforcementStatus !== 'confirmed' && (
+        <p role="status" className="mt-3 rounded-lg border border-amber-300/30 bg-black/15 px-3 py-2 text-xs leading-5 text-amber-100">
+          {fa
+            ? 'توقف اتصال روی همهٔ سرورها هنوز تأیید نشده است. اگر همچنان متصل هستید، به پشتیبانی اطلاع دهید.'
+            : 'Account restriction is not yet confirmed on all servers; contact your administrator if your connection is still active.'}
+        </p>
       )}
       {active && !account.connections && (partial || account.trafficIncomplete) && <p className="mt-3 text-sm text-amber-200">{fa ? 'آمار بعضی سرورها به‌روز نیست.' : 'Some server data is out of date.'}</p>}
       {active && account.connections && (

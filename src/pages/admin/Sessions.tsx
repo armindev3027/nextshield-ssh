@@ -31,6 +31,11 @@ export function AdminSessions() {
 
   const activeServers = useMemo(() => new Set(sessions.map(s => String(s.serverId))).size, [sessions]);
   const hasFilter = selectedServer !== 'all' || query.trim() !== '';
+  const incompleteServers = useMemo(
+    () => servers.filter(s => s.sessionsStatus === 'incomplete' || s.sessionsReason),
+    [servers]
+  );
+  const hasStaleSessions = useMemo(() => sessions.some(s => s.stale), [sessions]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -97,6 +102,27 @@ export function AdminSessions() {
           </div>
         </div>
       </section>
+
+      {(incompleteServers.length > 0 || hasStaleSessions) && (
+        <div role="status" className="flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+          <Activity className="w-4 h-4 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              {isFa
+                ? 'وضعیت نشست‌ها برای برخی نودها ناقص یا قدیمی است؛ نبود ردیف در پایگاه داده به معنی قطع قطعی اتصال نیست.'
+                : 'Session data is incomplete or stale for some nodes; absence of a row in the database is not proof that a connection stopped.'}
+            </p>
+            {incompleteServers.length > 0 && (
+              <p>
+                {isFa ? 'نودهای ناقص: ' : 'Incomplete nodes: '}
+                {incompleteServers
+                  .map(s => `${s.name}${s.sessionsReason ? ` (${s.sessionsReason})` : ''}`)
+                  .join(' · ')}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
       <Card className="p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row gap-3">
@@ -180,7 +206,14 @@ export function AdminSessions() {
                       <td className="px-5 py-3.5 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400 max-w-[180px] [overflow-wrap:anywhere] select-all" dir="ltr">{s.clientIp}</td>
                       <td className="px-5 py-3.5 text-xs font-mono text-zinc-600 dark:text-zinc-400">{s.protocol}</td>
                       <td className="px-5 py-3.5 text-xs font-mono tabular-nums text-zinc-600 dark:text-zinc-400">{s.pid}</td>
-                      <td className="px-5 py-3.5 text-xs tabular-nums text-zinc-600 dark:text-zinc-400 whitespace-nowrap">{formatDateTime(s.startedAt, lang)}</td>
+                      <td className="px-5 py-3.5 text-xs tabular-nums text-zinc-600 dark:text-zinc-400 whitespace-nowrap">
+                        {formatDateTime(s.startedAt, lang)}
+                        {s.stale && (
+                          <span className="ms-1.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                            {isFa ? 'قدیمی' : 'stale'}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-5 py-3.5 text-end">
                         <button
                           type="button"

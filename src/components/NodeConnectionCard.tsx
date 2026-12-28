@@ -4,6 +4,7 @@ import { Check, Copy, QrCode, Server } from 'lucide-react';
 import { protocolHint } from '../lib/protocols';
 import { useLanguage } from '../contexts/LanguageContext';
 import { buildSshCommand, buildWebSocketPayload } from '../lib/format';
+import { dropbearClientNotice } from '../lib/dropbear';
 
 export interface ConnectionCardNode {
   id: number;
@@ -18,6 +19,8 @@ export interface ConnectionCardNode {
   stunnelPort: number | null;
   udpgwPort: number | null;
   customConfig?: string;
+  dropbearUnreliable?: boolean;
+  dropbearCompat?: string;
 }
 
 interface NodeConnectionCardProps {
@@ -148,6 +151,11 @@ export function NodeConnectionCard({
         {detailsOpen && (
           <div className="mt-3 space-y-3 text-sm">
             <p className="text-sm"><span>{lang === 'fa' ? 'آدرس سرور' : 'Server address'}</span> · <bdi dir="ltr" className="select-all font-mono [overflow-wrap:anywhere]">{node.host}</bdi></p>
+            {node.dropbearUnreliable && (
+              <p role="status" className="text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+                {dropbearClientNotice(node.dropbearCompat, lang)}
+              </p>
+            )}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono tabular-nums" dir="ltr">
               {ports
                 .filter((p) => p.value)

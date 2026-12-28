@@ -100,20 +100,124 @@ export interface TrafficSample {
   errors: string[];
 }
 
+export interface TrafficRecordOptions {
+  /** Monotonic per-node request token assigned by the scheduler before collection. */
+  sequence?: number;
+  /** Collection generation, bumped after a backup restore to reject pre-restore samples. */
+  epoch?: number;
+  nowMs?: number;
+}
+
+let sampleEpoch = 0;
+const issuedSequenceByServer = new Map<number, number>();
+const acceptedSequenceByServer = new Map<number, number>();
+
+export interface TrafficRateObservation {
+  observedAtMs: number;
+  rateBytesPerSec: number | null;
+  /** Counter total at the prior complete sample on the same boot (null if none). */
+  previousBytes: number | null;
+}
+
+// In-memory only: after a panel restart rates are unknown and the predictive
+// planner conservatively falls back to the assumed per-node rate.
+const rateObservationsByServer = new Map<
+  number,
+  Map<
+    string,
+    {
+      boot: string;
+      totalBytes: number;
+      previousBytes: number | null;
+      observedAtMs: number;
+      rateBytesPerSec: number | null;
+    }
+  >
+>();
+const lastCompleteSampleAtByServer = new Map<number, number>();
+
+export function getTrafficRateObservation(
+  serverId: number,
+  username: string
+): TrafficRateObservation | null {
+  const entry = rateObservationsByServer.get(serverId)?.get(username);
+  if (!entry) return null;
+  return {
+    observedAtMs: entry.observedAtMs,
+    rateBytesPerSec: entry.rateBytesPerSec,
+    previousBytes: entry.previousBytes,
+  };
+}
+
+export function getServerLastCompleteSampleAt(serverId: number): number | null {
+  return lastCompleteSampleAtByServer.get(serverId) ?? null;
+}
+
+// All node observations refer to the same database generation.
+export function currentObservationEpoch(): number {
+  return sampleEpoch;
+}
+
+/** Allocate a monotonic token before starting a traffic collection on a node. */
+export function nextTrafficSampleToken(serverId: number): { sequence: number; epoch: number } {
+  const sequence = (issuedSequenceByServer.get(serverId) || 0) + 1;
+  issuedSequenceByServer.set(serverId, sequence);
+  return { sequence, epoch: sampleEpoch };
+}
+
+/** Invalidate samples that were collected before a backup restore committed. */
+export function invalidateTrafficSampleState(): void {
+  sampleEpoch += 1;
+  acceptedSequenceByServer.clear();
+  rateObservationsByServer.clear();
+  lastCompleteSampleAtByServer.clear();
+}
+
+export interface TrafficRecordResult {
+  applied: boolean;
+  checkedAt: string | null;
+}
+
 // A lost SSH response or a failed SQLite write must not erase traffic.
 // Commit each absolute counter and its billed delta in the same transaction.
-export function recordTraffic(serverId: number, sample: TrafficSample) {
+export function recordTraffic(
+  serverId: number,
+  sample: TrafficSample,
+  options: TrafficRecordOptions = {}
+): TrafficRecordResult {
+  if (!sample?.boot || typeof sample.boot !== 'string' || !Array.isArray(sample.errors) || !sample.counters || typeof sample.counters !== 'object') {
+    throw Error('Invalid traffic snapshot');
+  }
+  for (const [source, totals] of Object.entries(sample.counters)) {
+    if (!['tx4', 'tx6', 'rx'].includes(source)) throw Error('Unexpected traffic source');
+    if (!totals || typeof totals !== 'object') throw Error('Invalid traffic counter');
+    for (const [username, bytes] of Object.entries(totals)) {
+      if (!isValidLinuxUsername(username) || !Number.isSafeInteger(bytes) || bytes < 0) throw Error('Invalid traffic counter');
+    }
+  }
+
+  if (options.epoch !== undefined && options.epoch !== sampleEpoch) {
+    return { applied: false, checkedAt: null };
+  }
+  if (options.sequence !== undefined) {
+    const lastSequence = acceptedSequenceByServer.get(serverId);
+    if (lastSequence !== undefined && options.sequence <= lastSequence) {
+      return { applied: false, checkedAt: null };
+    }
+  }
+
   const db = getDb();
-  if (!sample?.boot || typeof sample.boot !== 'string' || !Array.isArray(sample.errors)) throw Error('Invalid traffic snapshot');
   const prior = db.prepare('SELECT boot, bytes FROM usage_checkpoints WHERE server_id = ? AND user_id = ? AND source = ?');
   const save = db.prepare('INSERT OR REPLACE INTO usage_checkpoints (server_id,user_id,source,boot,bytes) VALUES (?,?,?,?,?)');
   const lookup = db.prepare('SELECT id FROM users WHERE username = ?');
   const charge = db.prepare('UPDATE users SET used_bytes = used_bytes + ? WHERE id = ?');
+  const completed = !sample.errors.length && Boolean(sample.counters.rx);
+  const checkedAt = completed ? new Date(options.nowMs ?? Date.now()).toISOString() : null;
+  const trafficReason = completed ? '' : classifyTrafficErrors(sample.errors, sample.counters);
+
   runInTransaction(() => {
     for (const [source, totals] of Object.entries(sample.counters)) {
-      if (!['tx4', 'tx6', 'rx'].includes(source)) throw Error('Unexpected traffic source');
       for (const [username, bytes] of Object.entries(totals)) {
-        if (!isValidLinuxUsername(username) || !Number.isSafeInteger(bytes) || bytes < 0) throw Error('Invalid traffic counter');
         const user = lookup.get(username);
         if (!user) continue;
         const last = prior.get(serverId, user.id, source) as { boot: string; bytes: number } | undefined;
@@ -121,10 +225,89 @@ export function recordTraffic(serverId: number, sample: TrafficSample) {
         const delta = last?.boot === 'baseline' ? 0 :
           last && last.boot === sample.boot && bytes >= last.bytes ? bytes - last.bytes : bytes;
         if (delta > 0) charge.run(delta, user.id);
-        if (!last || last.boot !== sample.boot || delta) save.run(serverId, user.id, source, sample.boot, bytes);
+        // Persist zero/rewound counters too: otherwise the next sample after a local
+        // counter reset would incorrectly subtract the old higher checkpoint.
+        if (!last || last.boot !== sample.boot || last.bytes !== bytes) {
+          save.run(serverId, user.id, source, sample.boot, bytes);
+        }
       }
     }
-    const completed = !sample.errors.length && sample.counters.rx;
-    db.prepare('UPDATE servers SET traffic_checked_at = ? WHERE id = ?').run(completed ? new Date().toISOString() : null, serverId);
+    db.prepare(
+      "UPDATE servers SET traffic_checked_at = ?, traffic_status = ?, traffic_reason = ? WHERE id = ?"
+    ).run(checkedAt, completed ? 'ok' : 'incomplete', trafficReason, serverId);
   });
+
+  if (options.sequence !== undefined) {
+    acceptedSequenceByServer.set(serverId, options.sequence);
+  }
+
+  if (completed) {
+    const observedAtMs = options.nowMs ?? Date.now();
+    lastCompleteSampleAtByServer.set(serverId, observedAtMs);
+    let perUser = rateObservationsByServer.get(serverId);
+    if (!perUser) {
+      perUser = new Map();
+      rateObservationsByServer.set(serverId, perUser);
+    }
+    const totalsByUser = new Map<string, number>();
+    for (const [source, totals] of Object.entries(sample.counters)) {
+      if (!totals) continue;
+      for (const [username, bytes] of Object.entries(totals)) {
+        if (typeof bytes !== 'number' || !Number.isFinite(bytes)) continue;
+        if (source !== 'rx' && source !== 'tx4' && source !== 'tx6') continue;
+        totalsByUser.set(username, (totalsByUser.get(username) || 0) + bytes);
+      }
+    }
+    for (const [username, totalBytes] of totalsByUser) {
+      const previous = perUser.get(username);
+      let rateBytesPerSec: number | null = null;
+      if (
+        previous &&
+        previous.boot === sample.boot &&
+        observedAtMs > previous.observedAtMs &&
+        totalBytes >= previous.totalBytes
+      ) {
+        rateBytesPerSec = ((totalBytes - previous.totalBytes) * 1000) / (observedAtMs - previous.observedAtMs);
+      }
+      perUser.set(username, {
+        boot: sample.boot,
+        totalBytes,
+        previousBytes: previous && previous.boot === sample.boot ? previous.totalBytes : null,
+        observedAtMs,
+        rateBytesPerSec,
+      });
+    }
+  }
+  return { applied: true, checkedAt };
+}
+
+/** Convert raw probe errors to a short, non-sensitive status code. */
+export function classifyTrafficErrors(
+  errors: string[],
+  counters?: TrafficSample['counters']
+): string {
+  const joined = (errors || []).join(' ').toLowerCase();
+  if (joined.includes('rx')) return 'rx_counter_unavailable';
+  if (joined.includes('tx4') || joined.includes('iptables')) return 'tx_ipv4_counter_unavailable';
+  if (joined.includes('tx6') || joined.includes('ip6tables')) return 'tx_ipv6_counter_unavailable';
+  if (joined.includes('timeout')) return 'traffic_probe_timeout';
+  if (errors?.length) return 'traffic_counters_incomplete';
+  if (!counters?.rx) return 'rx_counter_missing';
+  return 'traffic_incomplete';
+}
+
+/**
+ * Mark a node's usage snapshot as stale without erasing last known totals.
+ * A failed/invalid probe never resets usage to zero; it only records an
+ * incomplete status and a safe reason code.
+ */
+export function markTrafficUnavailable(serverId: number, reasonCode = 'traffic_probe_failed'): void {
+  try {
+    const safeCode = /^[a-z0-9_]{3,48}$/.test(reasonCode) ? reasonCode : 'traffic_probe_failed';
+    getDb()
+      .prepare("UPDATE servers SET traffic_checked_at = NULL, traffic_status = 'incomplete', traffic_reason = ? WHERE id = ?")
+      .run(safeCode, serverId);
+  } catch {
+    // Best effort: a health/collection failure must not crash the scheduler.
+  }
 }

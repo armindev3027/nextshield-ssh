@@ -157,6 +157,13 @@ export function ProtocolPortGrid<T extends ProtocolFields>({
           );
         })}
       </div>
+      {state.enableDropbear && (
+        <p role="note" className="text-[11px] leading-relaxed text-amber-800 dark:text-amber-300">
+          {fa
+            ? 'Dropbear به‌صورت پیش‌فرض خاموش است و پس از اتصال بررسی می‌شود. اگر پردازش‌های تونل با UID کاربر اجرا نشوند، ممکن است سهمیه و قطع اتصال قابل تأیید نباشد؛ Dropbear برای حساب‌های محدود پیشنهاد نمی‌شود. سرویس‌ها، دسترسی‌های موجود و فایروال خودکار تغییر نمی‌کنند.'
+            : 'Dropbear is off by default and verified after connection. If tunnel workers do not run under the user UID, quota enforcement and disconnection may not be verifiable; Dropbear is not recommended for limited accounts. Existing services, access and firewall are not changed automatically.'}
+        </p>
+      )}
       {error && (
         <p role="alert" className="text-xs text-rose-600 dark:text-rose-400 leading-relaxed">
           {error}
